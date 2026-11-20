@@ -10,21 +10,6 @@
 
 #include "utils/common.h"
 
-#define ERR_STREAM MUXDEF(CMM_OUTPUT_STDERR, stderr, stdout)
-
-#ifndef CMM_ENABLE_FUNCTION_DECLARATIONS
-#	define CMM_ENABLE_FUNCTION_DECLARATIONS 1
-#endif
-#ifndef CMM_ENABLE_COMPARE_ARRAY_SIZE
-#	define CMM_ENABLE_COMPARE_ARRAY_SIZE 0
-#endif
-#ifndef CMM_ENABLE_NESTED_SCOPES
-#	define CMM_ENABLE_NESTED_SCOPES 1
-#endif
-#ifndef CMM_ENABLE_STRUCTURAL_STRUCTS
-#	define CMM_ENABLE_STRUCTURAL_STRUCTS 1
-#endif
-
 extern unsigned int cmm_error_count;
 extern int cmm_last_error_line;
 

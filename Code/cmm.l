@@ -13,8 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define ERR_STREAM MUXDEF(CMM_OUTPUT_STDERR, stderr, stdout)
+#include "utils/common.h"
 
 /*@if FEATURE_ENABLE_COMMENTS@*/
 #define YY_USER_INIT BEGIN(COMMENTS_ENABLED)

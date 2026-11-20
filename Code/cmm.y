@@ -7,8 +7,6 @@
 #include "ast/ast_defs.h"
 #include "utils/common.h"
 
-#define ERR_STREAM MUXDEF(CMM_OUTPUT_STDERR, stderr, stdout)
-
 int yylex(void);
 void yyerror(BaseAST **ast, char const *err_info);
 
