@@ -3,10 +3,13 @@ TYPST	?= typst
 ZIP		?= zip
 GIT		?= git
 
-.PHONY: all zip
+.PHONY: all test zip
 
 all:
 	$(MAKE) -C Code
+
+test:
+	$(MAKE) -C Code test
 
 zip:
 	$(MAKE) -C Code clean

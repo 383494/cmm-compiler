@@ -1,0 +1,13 @@
+int counter;
+
+int bump(int amount) {
+  counter = counter + amount;
+  return counter;
+}
+
+int main() {
+  counter = 5;
+  write(bump(2));
+  write(bump(3));
+  return 0;
+}

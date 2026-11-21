@@ -1,0 +1,16 @@
+int trace(int marker) {
+  write(marker);
+  return marker;
+}
+
+int main() {
+  if (0 && trace(1)) {
+    write(2);
+  }
+  if (1 || trace(3)) {
+    write(4);
+  }
+  write(!0);
+  write(!5);
+  return 0;
+}

@@ -1,0 +1,17 @@
+struct Point {
+  int x;
+  int y;
+};
+
+int main() {
+  int values[3];
+  struct Point point;
+  values[0] = 10;
+  values[1] = 20;
+  values[2] = 30;
+  point.x = values[0] + values[2];
+  point.y = values[1];
+  write(point.x);
+  write(point.y);
+  return 0;
+}

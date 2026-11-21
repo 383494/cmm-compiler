@@ -41,6 +41,7 @@ CDB_SOURCES    := $(C_SOURCES) $(GRAMMAR_C) $(LEXER_C)
 all: parser
 test: $(PARSER)
 	cd .. && $(foreach v,$(FEATURE_VARS),$(v)=$($(v))) sh tests/run.sh Code/$(PARSER)
+	cd .. && $(foreach v,$(FEATURE_VARS),$(v)=$($(v))) sh tests/ir/run.sh Code/$(PARSER)
 
 
 

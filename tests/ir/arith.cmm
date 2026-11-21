@@ -1,0 +1,13 @@
+int main() {
+  int alpha;
+  int beta;
+  alpha = 7;
+  beta = 2;
+  write(alpha + beta);
+  write(alpha - beta);
+  write(alpha * beta);
+  write(alpha / beta);
+  write(alpha + 5);
+  write(-3);
+  return 0;
+}

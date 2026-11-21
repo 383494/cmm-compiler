@@ -1,0 +1,9 @@
+int main() {
+  int value;
+  int VALUE;
+  value = 1;
+  VALUE = 2;
+  write(value);
+  write(VALUE);
+  return 0;
+}

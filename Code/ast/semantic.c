@@ -1,6 +1,7 @@
 #include "semantic.h"
 
-#include "ast_ops.h"
+#include "ast/ast_visitor.h"
+#include "ir/types.h"
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -13,47 +14,15 @@
 extern unsigned int cmm_error_count;
 extern int cmm_last_error_line;
 
-typedef enum {
-	TY_ERROR,
-	TY_INT,
-	TY_FLOAT,
-	TY_ARRAY,
-	TY_STRUCT,
-} TypeKind;
-
-typedef struct Type Type;
-typedef struct StructInfo StructInfo;
-
-struct Type {
-	TypeKind kind;
-	Type *elem;          // TY_ARRAY
-	int length;          // TY_ARRAY
-	StructInfo *struc;   // TY_STRUCT
+static const TypePolicy source_type_policy = {
+	.strict_array_size = CMM_ENABLE_COMPARE_ARRAY_SIZE != 0,
+	.structural_structs = CMM_ENABLE_STRUCTURAL_STRUCTS != 0,
 };
 
-typedef struct StructField {
-	const char *name;
+typedef struct ExprValue {
 	Type *type;
-} StructField;
-
-struct StructInfo {
-	const char *tag;   // NULL for anonymous structs
-	DEQUE_T(StructField) fields;
-	Type *type;
-};
-
-typedef struct VarInfo {
-	const char *name;
-	Type *type;
-} VarInfo;
-
-typedef struct FuncInfo {
-	const char *name;
-	Type *ret;
-	DEQUE_T(Type *) param_types;
-	bool defined;
-	int decl_line;
-} FuncInfo;
+	bool lvalue;
+} ExprValue;
 
 typedef struct Scope {
 	struct Scope *parent;
@@ -65,20 +34,58 @@ typedef struct Arena {
 	DEQUE_T(void *) blocks;
 } Arena;
 
+typedef struct {
+	const void *key;
+	ExprInfo *value;
+} ExprEntry;
+
+typedef struct {
+	const void *key;
+	VarInfo *value;
+} VarEntry;
+
+typedef struct {
+	const void *key;
+	FuncInfo *value;
+} FuncEntry;
+
+typedef struct {
+	const void *key;
+	StructInfo *value;
+} StructEntry;
+
+typedef struct {
+	ExprEntry *exprs;
+	VarEntry *var_decls;
+	VarEntry *params;
+	FuncEntry *functions;
+	StructEntry *struct_defs;
+} SemanticTables;
+
 typedef struct Checker {
 	Arena arena;
+	TypeTable *types;
 	Type *t_int;
 	Type *t_float;
-	Type *t_error;
 	STRMAP_T(FuncInfo *) funcs;
-	DEQUE_T(FuncInfo *) all_funcs;
-	DEQUE_T(StructInfo *) all_structs;
+	Scope *global_scope;
+	bool in_function;
 	Type *current_return;
+	SemanticTables tables;
 } Checker;
 
-struct SemanticContext {
+typedef struct SemanticContext {
+	ASTVisitor base;
 	Checker *checker;
 	Scope *scope;
+	ExprValue value;
+	Type *type;
+	bool declaring;
+} SemanticContext;
+
+struct SemanticModule {
+	Checker checker;
+	Scope global;
 };
 
 static void semantic_error(int lineno, int type, const char *format, ...) {
@@ -111,77 +118,25 @@ static void arena_free(Arena *arena) {
 	dq_free_handle(arena->blocks);
 }
 
-static Type *new_type(Checker *c, TypeKind kind) {
-	Type *type = arena_alloc(&c->arena, sizeof *type);
-	type->kind = kind;
-	return type;
+static ExprInfo *expr_info(Checker *c, Exp *exp) {
+	ExprInfo *info = hm_get(c->tables.exprs, exp);
+	if(info != NULL) {
+		return info;
+	}
+	info = arena_alloc(&c->arena, sizeof *info);
+	info->field_index = -1;
+	hm_put_handle(c->tables.exprs, exp, info);
+	return info;
 }
 
-static bool is_numeric(Type *type) {
-	return type != NULL && (type->kind == TY_INT || type->kind == TY_FLOAT);
-}
-
-static bool is_error_type(Type *type) {
+static bool is_invalid_type(Type *type) {
 	if(type == NULL) {
 		return true;
 	}
-	if(type->kind == TY_ERROR) {
-		return true;
-	}
 	if(type->kind == TY_ARRAY) {
-		return is_error_type(type->elem);
+		return is_invalid_type(type->elem);
 	}
 	return false;
-}
-
-static bool types_equal(Type *lhs, Type *rhs);
-
-#if CMM_ENABLE_STRUCTURAL_STRUCTS
-static bool structs_equal(StructInfo *lhs, StructInfo *rhs) {
-	if(lhs == rhs) {
-		return true;
-	}
-	if(lhs == NULL || rhs == NULL) {
-		return false;
-	}
-	size_t count = dq_len(lhs->fields);
-	if(count != dq_len(rhs->fields)) {
-		return false;
-	}
-	for(size_t i = 0; i < count; ++i) {
-		StructField *left = &dq_at(lhs->fields, i);
-		StructField *right = &dq_at(rhs->fields, i);
-		if(!types_equal(left->type, right->type)) {
-			return false;
-		}
-	}
-	return true;
-}
-#endif
-
-static bool types_equal(Type *lhs, Type *rhs) {
-	if(lhs == rhs) {
-		return true;
-	}
-	if(lhs == NULL || rhs == NULL || lhs->kind != rhs->kind) {
-		return false;
-	}
-	switch(lhs->kind) {
-	case TY_ARRAY:
-#if CMM_ENABLE_COMPARE_ARRAY_SIZE
-		return lhs->length == rhs->length && types_equal(lhs->elem, rhs->elem);
-#else
-		return types_equal(lhs->elem, rhs->elem);
-#endif
-	case TY_STRUCT:
-#if CMM_ENABLE_STRUCTURAL_STRUCTS
-		return structs_equal(lhs->struc, rhs->struc);
-#else
-		return lhs->struc == rhs->struc;
-#endif
-	default:
-		return true;
-	}
 }
 
 static VarInfo *find_var(Scope *scope, const char *name) {
@@ -249,19 +204,11 @@ static void leave_scope(Scope *scope, Scope *storage) {
 }
 
 static StructInfo *new_struct_info(Checker *c, const char *tag) {
-	StructInfo *info = arena_alloc(&c->arena, sizeof *info);
-	info->tag = tag;
-	info->type = new_type(c, TY_STRUCT);
-	info->type->struc = info;
-	dq_push_back_handle(c->all_structs, info);
-	return info;
+	return struct_info_new(c->types, tag);
 }
 
 static Type *array_type(Checker *c, Type *elem, int length) {
-	Type *type = new_type(c, TY_ARRAY);
-	type->elem = elem;
-	type->length = length;
-	return type;
+	return type_array(c->types, elem, length);
 }
 
 static Type *make_var_type(Checker *c, Type *base, DEQUE_T(int) dims,
@@ -272,11 +219,11 @@ static Type *make_var_type(Checker *c, Type *base, DEQUE_T(int) dims,
 	return array_type(c, make_var_type(c, base, dims, index + 1), dq_at(dims, index));
 }
 
-static void define_var(Checker *c, Scope *scope, const char *name, Type *type,
-					   int lineno) {
+static VarInfo *define_var(Checker *c, Scope *scope, const char *name,
+						   Type *type, VarStorage storage, int lineno) {
 	if(strmap_has(scope->vars, name)) {
 		semantic_error(lineno, 3, "redefinition of variable '%s'", name);
-		return;
+		return NULL;
 	}
 	if(find_struct(scope, name) != NULL) {
 		semantic_error(lineno, 3, "variable '%s' conflicts with a previously defined struct", name);
@@ -284,7 +231,9 @@ static void define_var(Checker *c, Scope *scope, const char *name, Type *type,
 	VarInfo *info = arena_alloc(&c->arena, sizeof *info);
 	info->name = name;
 	info->type = type;
+	info->storage = storage;
 	strmap_put_handle(scope->vars, name, info);
+	return info;
 }
 
 static void register_struct(Checker *c, Scope *scope, StructInfo *info,
@@ -305,8 +254,8 @@ static void register_struct(Checker *c, Scope *scope, StructInfo *info,
 	strmap_put_handle(scope->structs, info->tag, info);
 }
 
-static ExprValue error_value(SemanticContext *ctx) {
-	return (ExprValue){.type = ctx->checker->t_error, .lvalue = false};
+static ExprValue error_value(void) {
+	return (ExprValue){.type = NULL, .lvalue = false};
 }
 
 static ExprValue expr_value(Type *type, bool lvalue) {
@@ -314,31 +263,46 @@ static ExprValue expr_value(Type *type, bool lvalue) {
 }
 
 static ExprValue check_exp(SemanticContext *ctx, Exp *exp) {
-	if(exp == NULL || exp->ops == NULL || exp->ops->check == NULL) {
-		return error_value(ctx);
+	if(exp == NULL) {
+		return error_value();
 	}
-	return CALL(exp, ops->check, ctx);
+	VISIT(exp, ctx);
+	return ctx->value;
 }
 
 static Type *resolve_spec(SemanticContext *ctx, BaseSpecifier *spec) {
-	if(spec == NULL || spec->ops == NULL || spec->ops->resolve == NULL) {
-		return ctx->checker->t_error;
+	if(spec == NULL) {
+		return NULL;
 	}
-	return CALL(spec, ops->resolve, ctx);
+	bool declaring = ctx->declaring;
+	ctx->declaring = false;
+	VISIT(spec, ctx);
+	ctx->declaring = declaring;
+	return ctx->type;
+}
+
+static void declare_spec(SemanticContext *ctx, BaseSpecifier *spec) {
+	if(spec == NULL) {
+		return;
+	}
+	bool declaring = ctx->declaring;
+	ctx->declaring = true;
+	VISIT(spec, ctx);
+	ctx->declaring = declaring;
 }
 
 static void check_stmt(SemanticContext *ctx, BaseStmt *stmt) {
-	CALLN(stmt, ops->check, ctx);
+	VISIT(stmt, ctx);
 }
 
 static bool numeric_operands(SemanticContext *ctx, Exp *exp,
 							 Type **operand_type) {
 	ExprValue lhs = check_exp(ctx, exp->lhs);
 	ExprValue rhs = check_exp(ctx, exp->rhs);
-	if(is_error_type(lhs.type) || is_error_type(rhs.type)) {
+	if(is_invalid_type(lhs.type) || is_invalid_type(rhs.type)) {
 		return false;
 	}
-	if(!is_numeric(lhs.type) || !is_numeric(rhs.type) ||
+	if(!type_is_numeric(lhs.type) || !type_is_numeric(rhs.type) ||
 	   lhs.type->kind != rhs.type->kind) {
 		semantic_error(exp->super.lineno, 7, "invalid operand types for operator");
 		return false;
@@ -350,7 +314,7 @@ static bool numeric_operands(SemanticContext *ctx, Exp *exp,
 static bool integer_operands(SemanticContext *ctx, Exp *exp) {
 	ExprValue lhs = check_exp(ctx, exp->lhs);
 	ExprValue rhs = check_exp(ctx, exp->rhs);
-	if(is_error_type(lhs.type) || is_error_type(rhs.type)) {
+	if(is_invalid_type(lhs.type) || is_invalid_type(rhs.type)) {
 		return false;
 	}
 	if(lhs.type->kind != TY_INT || rhs.type->kind != TY_INT) {
@@ -362,7 +326,7 @@ static bool integer_operands(SemanticContext *ctx, Exp *exp) {
 
 static void check_condition(SemanticContext *ctx, Exp *cond) {
 	Type *type = check_exp(ctx, cond).type;
-	if(is_error_type(type)) {
+	if(is_invalid_type(type)) {
 		return;
 	}
 	if(type->kind != TY_INT) {
@@ -373,34 +337,46 @@ static void check_condition(SemanticContext *ctx, Exp *cond) {
 static void check_compst_body(SemanticContext *ctx, CompSt *comp) {
 	dq_foreach(comp->defs, i) {
 		BaseDef *def = dq_at(comp->defs, i);
-		CALLN(def, ops->check, ctx);
+		VISIT(def, ctx);
 	}
 	dq_foreach(comp->stmts, i) {
 		check_stmt(ctx, dq_at(comp->stmts, i));
 	}
 }
 
-static void check_spec_def(BaseDef *base, SemanticContext *ctx) {
-	SpecDef *this = (SpecDef *)base;
-	CALLN(this->super.spec, ops->declare, ctx);
+static void sem_visit_Program(ASTVisitor *base, Program *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
+	dq_foreach(this->ext_defs, i) {
+		BaseDef *def = dq_at(this->ext_defs, i);
+		VISIT(def, ctx);
+	}
 }
 
-static void check_var_init_defs(BaseDef *base, SemanticContext *ctx) {
-	VarInitDefs *this = (VarInitDefs *)base;
+static void sem_visit_SpecDef(ASTVisitor *base, SpecDef *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
+	declare_spec(ctx, this->super.spec);
+}
+
+static void sem_visit_VarInitDefs(ASTVisitor *base, VarInitDefs *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	Checker *c = ctx->checker;
 	Type *base_type = resolve_spec(ctx, this->super.spec);
 	dq_foreach(this->var_decs, i) {
 		UntypedVarDef *var = dq_at(this->var_decs, i);
 		Type *type = make_var_type(c, base_type, var->dims, 0);
-		define_var(c, ctx->scope, var->name, type, var->super.lineno);
+		VarStorage storage = c->in_function ? VAR_LOCAL : VAR_GLOBAL;
+		VarInfo *info = define_var(c, ctx->scope, var->name, type, storage, var->super.lineno);
+		if(info != NULL) {
+			hm_put_handle(c->tables.var_decls, var, info);
+		}
 		if(var->opt_init == NULL) {
 			continue;
 		}
 		Type *init = check_exp(ctx, var->opt_init).type;
-		if(is_error_type(type) || is_error_type(init)) {
+		if(is_invalid_type(type) || is_invalid_type(init)) {
 			continue;
 		}
-		if(type->kind == TY_ARRAY || !types_equal(type, init)) {
+		if(type->kind == TY_ARRAY || !types_compat(type, init, source_type_policy)) {
 			semantic_error(var->super.lineno, 5, "type mismatch in initialization of '%s'", var->name);
 		}
 	}
@@ -408,22 +384,22 @@ static void check_var_init_defs(BaseDef *base, SemanticContext *ctx) {
 
 static bool function_signature_equal(FuncInfo *info, Type *ret,
 									 DEQUE_T(Type *) params) {
-	if(!types_equal(info->ret, ret)) {
+	if(!types_compat(info->ret, ret, source_type_policy)) {
 		return false;
 	}
 	if(dq_len(info->param_types) != dq_len(params)) {
 		return false;
 	}
 	dq_foreach(params, i) {
-		if(!types_equal(dq_at(info->param_types, i), dq_at(params, i))) {
+		if(!types_compat(dq_at(info->param_types, i), dq_at(params, i), source_type_policy)) {
 			return false;
 		}
 	}
 	return true;
 }
 
-static void check_fun_dec(BaseDef *base, SemanticContext *ctx) {
-	FunDec *this = (FunDec *)base;
+static void sem_visit_FunDec(ASTVisitor *base, FunDec *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	Checker *c = ctx->checker;
 	Type *ret = resolve_spec(ctx, this->super.spec);
 
@@ -451,7 +427,6 @@ static void check_fun_dec(BaseDef *base, SemanticContext *ctx) {
 		info->defined = !is_declaration;
 		info->decl_line = is_declaration ? this->super.super.lineno : 0;
 		strmap_put_handle(c->funcs, this->name, info);
-		dq_push_back_handle(c->all_funcs, info);
 	} else {
 		if(!is_declaration && info->defined) {
 			semantic_error(this->super.super.lineno, 4, "redefinition of function '%s'", this->name);
@@ -472,6 +447,7 @@ static void check_fun_dec(BaseDef *base, SemanticContext *ctx) {
 		dq_free_handle(params);
 		params = NULL;
 	}
+	hm_put_handle(c->tables.functions, this, info);
 
 	if(this->opt_body != NULL) {
 		Scope scope_storage;
@@ -485,54 +461,55 @@ static void check_fun_dec(BaseDef *base, SemanticContext *ctx) {
 				Type *base_type = resolve_spec(ctx, param->spec);
 				type = make_var_type(c, base_type, param->var_dec->dims, 0);
 			}
-			define_var(c, scope, param->var_dec->name, type, param->var_dec->super.lineno);
+			VarInfo *info = define_var(c, scope, param->var_dec->name, type, VAR_PARAM, param->var_dec->super.lineno);
+			if(info != NULL) {
+				hm_put_handle(c->tables.params, param, info);
+			}
 		}
 
 		Type *previous_return = c->current_return;
+		bool previous_in_function = c->in_function;
 		c->current_return = ret;
-		SemanticContext body = {.checker = c, .scope = scope};
+		c->in_function = true;
+		SemanticContext body = *ctx;
+		body.scope = scope;
 		check_compst_body(&body, this->opt_body);
+		c->in_function = previous_in_function;
 		c->current_return = previous_return;
 		leave_scope(scope, &scope_storage);
 	}
 }
 
-static Type *check_type_specifier(BaseSpecifier *base, SemanticContext *ctx) {
-	TypeSpecifier *this = (TypeSpecifier *)base;
+static void sem_visit_TypeSpecifier(ASTVisitor *base, TypeSpecifier *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	if(strcmp(this->type, "int") == 0) {
-		return ctx->checker->t_int;
+		ctx->type = ctx->checker->t_int;
+	} else if(strcmp(this->type, "float") == 0) {
+		ctx->type = ctx->checker->t_float;
+	} else {
+		ctx->type = NULL;
 	}
-	if(strcmp(this->type, "float") == 0) {
-		return ctx->checker->t_float;
-	}
-	return ctx->checker->t_error;
 }
 
-static void declare_type_specifier(BaseSpecifier *base, SemanticContext *ctx) {
-	(void)base;
-	(void)ctx;
-}
-
-static Type *check_struct_decl_specifier(BaseSpecifier *base,
-										 SemanticContext *ctx) {
-	StructDeclSpecifier *this = (StructDeclSpecifier *)base;
+static void sem_visit_StructDeclSpecifier(ASTVisitor *base,
+										  StructDeclSpecifier *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
+	if(ctx->declaring) {
+		ctx->type = NULL;
+		return;
+	}
 	StructInfo *info = find_struct(ctx->scope, this->tag);
 	if(info == NULL) {
-		semantic_error(base->super.lineno, 17, "undefined struct '%s'", this->tag);
-		return ctx->checker->t_error;
+		semantic_error(this->super.super.lineno, 17, "undefined struct '%s'", this->tag);
+		ctx->type = NULL;
+		return;
 	}
-	return info->type;
+	ctx->type = info->type;
 }
 
-static void declare_struct_decl_specifier(BaseSpecifier *base,
-										  SemanticContext *ctx) {
-	(void)base;
-	(void)ctx;
-}
-
-static Type *check_struct_def_specifier(BaseSpecifier *base,
-										SemanticContext *ctx) {
-	StructDefSpecifier *this = (StructDefSpecifier *)base;
+static void sem_visit_StructDefSpecifier(ASTVisitor *base,
+										 StructDefSpecifier *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	Checker *c = ctx->checker;
 	StructInfo *info = new_struct_info(c, this->opt_tag);
 	dq_foreach(this->defs, i) {
@@ -555,51 +532,49 @@ static Type *check_struct_def_specifier(BaseSpecifier *base,
 			dq_push_back_handle(info->fields, field);
 		}
 	}
-	register_struct(c, ctx->scope, info, base->super.lineno);
-	return info->type;
+	struct_info_finish(info);
+	hm_put_handle(c->tables.struct_defs, this, info);
+	register_struct(c, ctx->scope, info, this->super.super.lineno);
+	ctx->type = info->type;
 }
 
-static void declare_struct_def_specifier(BaseSpecifier *base,
-										 SemanticContext *ctx) {
-	(void)check_struct_def_specifier(base, ctx);
-}
-
-static void check_exp_stmt(BaseStmt *base, SemanticContext *ctx) {
-	ExpStmt *this = (ExpStmt *)base;
+static void sem_visit_ExpStmt(ASTVisitor *base, ExpStmt *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	(void)check_exp(ctx, this->exp);
 }
 
-static void check_return_stmt(BaseStmt *base, SemanticContext *ctx) {
-	ReturnStmt *this = (ReturnStmt *)base;
+static void sem_visit_ReturnStmt(ASTVisitor *base, ReturnStmt *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	Checker *c = ctx->checker;
 	Type *actual = check_exp(ctx, this->exp).type;
-	if(c->current_return == NULL || is_error_type(actual) ||
-	   is_error_type(c->current_return)) {
+	if(c->current_return == NULL || is_invalid_type(actual) ||
+	   is_invalid_type(c->current_return)) {
 		return;
 	}
-	if(!types_equal(actual, c->current_return)) {
+	if(!types_compat(actual, c->current_return, source_type_policy)) {
 		semantic_error(this->super.super.lineno, 8, "return type does not match function return type");
 	}
 }
 
-static void check_comp_st(BaseStmt *base, SemanticContext *ctx) {
-	CompSt *this = (CompSt *)base;
+static void sem_visit_CompSt(ASTVisitor *base, CompSt *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	Scope child_storage;
 	Scope *child = enter_scope(ctx, &child_storage);
-	SemanticContext inner = {.checker = ctx->checker, .scope = child};
+	SemanticContext inner = *ctx;
+	inner.scope = child;
 	check_compst_body(&inner, this);
 	leave_scope(child, &child_storage);
 }
 
-static void check_if_stmt(BaseStmt *base, SemanticContext *ctx) {
-	IfStmt *this = (IfStmt *)base;
+static void sem_visit_IfStmt(ASTVisitor *base, IfStmt *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	check_condition(ctx, this->cond);
 	check_stmt(ctx, this->then);
 	check_stmt(ctx, this->opt_else);
 }
 
-static void check_while_stmt(BaseStmt *base, SemanticContext *ctx) {
-	WhileStmt *this = (WhileStmt *)base;
+static void sem_visit_WhileStmt(ASTVisitor *base, WhileStmt *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
 	check_condition(ctx, this->cond);
 	check_stmt(ctx, this->body);
 }
@@ -608,8 +583,9 @@ static ExprValue check_exp_ID(Exp *this, SemanticContext *ctx) {
 	VarInfo *var = find_var(ctx->scope, this->name);
 	if(var == NULL) {
 		semantic_error(this->super.lineno, 1, "undefined variable '%s'", this->name);
-		return expr_value(ctx->checker->t_error, true);
+		return expr_value(NULL, true);
 	}
+	expr_info(ctx->checker, this)->var = var;
 	return expr_value(var->type, true);
 }
 
@@ -628,28 +604,28 @@ static ExprValue check_exp_ASSIGN(Exp *this, SemanticContext *ctx) {
 	ExprValue rhs = check_exp(ctx, this->rhs);
 	if(!lhs.lvalue) {
 		semantic_error(this->super.lineno, 6, "left operand of assignment is not an lvalue");
-		return expr_value(is_error_type(lhs.type) ? ctx->checker->t_error : lhs.type, false);
+		return expr_value(is_invalid_type(lhs.type) ? NULL : lhs.type, false);
 	}
-	if(is_error_type(lhs.type) || is_error_type(rhs.type)) {
-		return error_value(ctx);
+	if(is_invalid_type(lhs.type) || is_invalid_type(rhs.type)) {
+		return error_value();
 	}
-	if(lhs.type->kind == TY_ARRAY || !types_equal(lhs.type, rhs.type)) {
+	if(lhs.type->kind == TY_ARRAY || !types_compat(lhs.type, rhs.type, source_type_policy)) {
 		semantic_error(this->super.lineno, 5, "type mismatch in assignment");
-		return error_value(ctx);
+		return error_value();
 	}
 	return expr_value(lhs.type, false);
 }
 
 static ExprValue check_exp_AND(Exp *this, SemanticContext *ctx) {
 	if(!integer_operands(ctx, this)) {
-		return error_value(ctx);
+		return error_value();
 	}
 	return expr_value(ctx->checker->t_int, false);
 }
 
 static ExprValue check_exp_OR(Exp *this, SemanticContext *ctx) {
 	if(!integer_operands(ctx, this)) {
-		return error_value(ctx);
+		return error_value();
 	}
 	return expr_value(ctx->checker->t_int, false);
 }
@@ -657,7 +633,7 @@ static ExprValue check_exp_OR(Exp *this, SemanticContext *ctx) {
 static ExprValue check_numeric_binary(Exp *this, SemanticContext *ctx) {
 	Type *operand = NULL;
 	if(!numeric_operands(ctx, this, &operand)) {
-		return error_value(ctx);
+		return error_value();
 	}
 	return expr_value(operand, false);
 }
@@ -681,7 +657,7 @@ static ExprValue check_exp_DIV(Exp *this, SemanticContext *ctx) {
 static ExprValue check_relational(Exp *this, SemanticContext *ctx) {
 	Type *operand = NULL;
 	if(!numeric_operands(ctx, this, &operand)) {
-		return error_value(ctx);
+		return error_value();
 	}
 	return expr_value(ctx->checker->t_int, false);
 }
@@ -712,24 +688,24 @@ static ExprValue check_exp_GE(Exp *this, SemanticContext *ctx) {
 
 static ExprValue check_exp_NEG(Exp *this, SemanticContext *ctx) {
 	ExprValue operand = check_exp(ctx, this->lhs);
-	if(is_error_type(operand.type)) {
-		return error_value(ctx);
+	if(is_invalid_type(operand.type)) {
+		return error_value();
 	}
-	if(!is_numeric(operand.type)) {
+	if(!type_is_numeric(operand.type)) {
 		semantic_error(this->super.lineno, 7, "invalid operand type for unary '-'");
-		return error_value(ctx);
+		return error_value();
 	}
 	return expr_value(operand.type, false);
 }
 
 static ExprValue check_exp_NOT(Exp *this, SemanticContext *ctx) {
 	ExprValue operand = check_exp(ctx, this->lhs);
-	if(is_error_type(operand.type)) {
-		return error_value(ctx);
+	if(is_invalid_type(operand.type)) {
+		return error_value();
 	}
 	if(operand.type->kind != TY_INT) {
 		semantic_error(this->super.lineno, 7, "operand of '!' must have type int");
-		return error_value(ctx);
+		return error_value();
 	}
 	return expr_value(ctx->checker->t_int, false);
 }
@@ -750,7 +726,7 @@ static ExprValue check_exp_CALL_EXPR(Exp *this, SemanticContext *ctx) {
 			semantic_error(this->super.lineno, 2, "undefined function '%s'", this->name);
 		}
 		dq_free_handle(arg_types);
-		return error_value(ctx);
+		return error_value();
 	}
 
 	bool mismatch = dq_len(arg_types) != dq_len(func->param_types);
@@ -761,14 +737,15 @@ static ExprValue check_exp_CALL_EXPR(Exp *this, SemanticContext *ctx) {
 	for(size_t i = 0; i < count; ++i) {
 		Type *actual = dq_at(arg_types, i);
 		Type *expected = dq_at(func->param_types, i);
-		if(!is_error_type(actual) && !is_error_type(expected) &&
-		   !types_equal(actual, expected)) {
+		if(!is_invalid_type(actual) && !is_invalid_type(expected) &&
+		   !types_compat(actual, expected, source_type_policy)) {
 			mismatch = true;
 		}
 	}
 	if(mismatch) {
 		semantic_error(this->super.lineno, 9, "argument count or type mismatch in call to '%s'", this->name);
 	}
+	expr_info(ctx->checker, this)->func = func;
 	dq_free_handle(arg_types);
 	return expr_value(func->ret, false);
 }
@@ -776,14 +753,14 @@ static ExprValue check_exp_CALL_EXPR(Exp *this, SemanticContext *ctx) {
 static ExprValue check_exp_SUBSCRIPT(Exp *this, SemanticContext *ctx) {
 	ExprValue base = check_exp(ctx, this->lhs);
 	ExprValue index = check_exp(ctx, this->rhs);
-	if(is_error_type(base.type)) {
-		return expr_value(ctx->checker->t_error, true);
+	if(is_invalid_type(base.type)) {
+		return expr_value(NULL, true);
 	}
 	if(base.type->kind != TY_ARRAY) {
 		semantic_error(this->super.lineno, 10, "subscript operator applied to a non-array");
-		return expr_value(ctx->checker->t_error, true);
+		return expr_value(NULL, true);
 	}
-	if(!is_error_type(index.type) && index.type->kind != TY_INT) {
+	if(!is_invalid_type(index.type) && index.type->kind != TY_INT) {
 		semantic_error(this->super.lineno, 12, "array subscript is not an integer");
 	}
 	return expr_value(base.type->elem, base.lvalue);
@@ -791,94 +768,169 @@ static ExprValue check_exp_SUBSCRIPT(Exp *this, SemanticContext *ctx) {
 
 static ExprValue check_exp_MEMBER(Exp *this, SemanticContext *ctx) {
 	ExprValue base = check_exp(ctx, this->lhs);
-	if(is_error_type(base.type)) {
-		return expr_value(ctx->checker->t_error, true);
+	if(is_invalid_type(base.type)) {
+		return expr_value(NULL, true);
 	}
 	if(base.type->kind != TY_STRUCT) {
 		semantic_error(this->super.lineno, 13, "member access on a non-struct");
-		return expr_value(ctx->checker->t_error, true);
+		return expr_value(NULL, true);
 	}
 	StructField *field = find_field(base.type->struc, this->name);
 	if(field == NULL) {
 		semantic_error(this->super.lineno, 14, "struct has no field named '%s'", this->name);
-		return expr_value(ctx->checker->t_error, true);
+		return expr_value(NULL, true);
+	}
+	dq_foreach(base.type->struc->fields, i) {
+		if(&dq_at(base.type->struc->fields, i) == field) {
+			expr_info(ctx->checker, this)->field_index = (int)i;
+			break;
+		}
 	}
 	return expr_value(field->type, base.lvalue);
 }
 
-#define EXP_OPS_DEF(name) \
-	static const ExpOps exp_##name##_ops = {.check = check_exp_##name};
-APPLY(EXP_OPS_DEF, EXP_KINDS)
-#undef EXP_OPS_DEF
-
-const ExpOps *sem_exp_ops_for_kind(ExpKind kind) {
-	switch(kind) {
-#define EXP_CASE(name) \
-	case EXP_##name:   \
-		return &exp_##name##_ops;
+static void sem_visit_Exp(ASTVisitor *base, Exp *this) {
+	SemanticContext *ctx = (SemanticContext *)base;
+	switch(this->kind) {
+#define EXP_CASE(name)                            \
+	case EXP_##name:                              \
+		ctx->value = check_exp_##name(this, ctx); \
+		break;
 		APPLY(EXP_CASE, EXP_KINDS)
 #undef EXP_CASE
+	default:
+		ctx->value = error_value();
+		break;
 	}
-	return NULL;
+	ExprInfo *info = expr_info(ctx->checker, this);
+	info->type = ctx->value.type;
+	info->lvalue = ctx->value.lvalue;
 }
 
-const DefOps sem_spec_def_ops = {.check = check_spec_def};
-const DefOps sem_var_init_defs_ops = {.check = check_var_init_defs};
-const DefOps sem_fun_dec_ops = {.check = check_fun_dec};
-
-const SpecOps sem_type_specifier_ops = {.resolve = check_type_specifier,
-										.declare = declare_type_specifier};
-const SpecOps sem_struct_decl_specifier_ops = {
-	.resolve = check_struct_decl_specifier,
-	.declare = declare_struct_decl_specifier,
+static const ASTVisitor sem_visitor = {
+	.visit_Program = sem_visit_Program,
+	.visit_SpecDef = sem_visit_SpecDef,
+	.visit_VarInitDefs = sem_visit_VarInitDefs,
+	.visit_FunDec = sem_visit_FunDec,
+	.visit_TypeSpecifier = sem_visit_TypeSpecifier,
+	.visit_StructDeclSpecifier = sem_visit_StructDeclSpecifier,
+	.visit_StructDefSpecifier = sem_visit_StructDefSpecifier,
+	.visit_ExpStmt = sem_visit_ExpStmt,
+	.visit_ReturnStmt = sem_visit_ReturnStmt,
+	.visit_CompSt = sem_visit_CompSt,
+	.visit_IfStmt = sem_visit_IfStmt,
+	.visit_WhileStmt = sem_visit_WhileStmt,
+	.visit_Exp = sem_visit_Exp,
 };
-const SpecOps sem_struct_def_specifier_ops = {
-	.resolve = check_struct_def_specifier,
-	.declare = declare_struct_def_specifier,
-};
 
-const StmtOps sem_exp_stmt_ops = {.check = check_exp_stmt};
-const StmtOps sem_return_stmt_ops = {.check = check_return_stmt};
-const StmtOps sem_comp_st_ops = {.check = check_comp_st};
-const StmtOps sem_if_stmt_ops = {.check = check_if_stmt};
-const StmtOps sem_while_stmt_ops = {.check = check_while_stmt};
+static void define_builtin(Checker *c, const char *name, int param_count) {
+	FuncInfo *info = arena_alloc(&c->arena, sizeof *info);
+	info->name = name;
+	info->ret = c->t_int;
+	info->defined = true;
+	info->decl_line = 0;
+	for(int i = 0; i < param_count; ++i) {
+		dq_push_back_handle(info->param_types, c->t_int);
+	}
+	strmap_put_handle(c->funcs, name, info);
+}
 
-void semantic_check(Program *program) {
+SemanticModule *semantic_analyze(Program *program) {
 	if(program == NULL) {
-		return;
+		return NULL;
 	}
 
-	Checker checker = {0};
-	checker.t_int = new_type(&checker, TY_INT);
-	checker.t_float = new_type(&checker, TY_FLOAT);
-	checker.t_error = new_type(&checker, TY_ERROR);
-
-	Scope global = {0};
-	SemanticContext ctx = {.checker = &checker, .scope = &global};
-	dq_foreach(program->ext_defs, i) {
-		BaseDef *def = dq_at(program->ext_defs, i);
-		CALLN(def, ops->check, &ctx);
+	SemanticModule *module = calloc(1, sizeof *module);
+	if(module == NULL) {
+		abort();
 	}
+	Checker *checker = &module->checker;
+	checker->types = type_table_create();
+	checker->t_int = type_int(checker->types);
+	checker->t_float = type_float(checker->types);
+	checker->global_scope = &module->global;
+
+	define_builtin(checker, "read", 0);
+	define_builtin(checker, "write", 1);
+
+	SemanticContext ctx = {
+		.base = sem_visitor,
+		.checker = checker,
+		.scope = &module->global,
+	};
+	VISIT(program, &ctx.base);
 
 #if CMM_ENABLE_FUNCTION_DECLARATIONS
-	dq_foreach(checker.all_funcs, i) {
-		FuncInfo *info = dq_at(checker.all_funcs, i);
+	// diagnostic order is ignored
+	strmap_foreach(checker->funcs, entry) {
+		FuncInfo *info = entry->value;
 		if(info->decl_line != 0 && !info->defined) {
 			semantic_error(info->decl_line, 18, "function '%s' declared but not defined", info->name);
 		}
 	}
 #endif
 
-	dq_foreach(checker.all_structs, i) {
-		dq_free_handle(dq_at(checker.all_structs, i)->fields);
+	return module;
+}
+
+const ExprInfo *semantic_expr_info(const SemanticModule *module,
+								   const Exp *exp) {
+	if(module == NULL) {
+		return NULL;
 	}
-	dq_foreach(checker.all_funcs, i) {
-		dq_free_handle(dq_at(checker.all_funcs, i)->param_types);
+	return hm_get(module->checker.tables.exprs, exp);
+}
+
+const VarInfo *semantic_var_decl(const SemanticModule *module,
+								 const UntypedVarDef *var) {
+	if(module == NULL) {
+		return NULL;
 	}
-	dq_free_handle(checker.all_structs);
-	dq_free_handle(checker.all_funcs);
-	strmap_free_handle(global.vars);
-	strmap_free_handle(global.structs);
-	strmap_free_handle(checker.funcs);
-	arena_free(&checker.arena);
+	return hm_get(module->checker.tables.var_decls, var);
+}
+
+const VarInfo *semantic_param(const SemanticModule *module,
+							  const ParamDec *param) {
+	if(module == NULL) {
+		return NULL;
+	}
+	return hm_get(module->checker.tables.params, param);
+}
+
+const FuncInfo *semantic_function(const SemanticModule *module,
+								  const FunDec *func) {
+	if(module == NULL) {
+		return NULL;
+	}
+	return hm_get(module->checker.tables.functions, func);
+}
+
+const StructInfo *semantic_struct_def(const SemanticModule *module,
+									  const StructDefSpecifier *spec) {
+	if(module == NULL) {
+		return NULL;
+	}
+	return hm_get(module->checker.tables.struct_defs, spec);
+}
+
+void semantic_module_free(SemanticModule *module) {
+	if(module == NULL) {
+		return;
+	}
+	Checker *checker = &module->checker;
+	strmap_foreach(checker->funcs, entry) {
+		FuncInfo *info = entry->value;
+		dq_free_handle(info->param_types);
+	}
+	strmap_free_handle(module->global.vars);
+	strmap_free_handle(module->global.structs);
+	strmap_free_handle(checker->funcs);
+	hm_free_handle(checker->tables.exprs);
+	hm_free_handle(checker->tables.var_decls);
+	hm_free_handle(checker->tables.params);
+	hm_free_handle(checker->tables.functions);
+	hm_free_handle(checker->tables.struct_defs);
+	arena_free(&checker->arena);
+	type_table_destroy(checker->types);
+	free(module);
 }

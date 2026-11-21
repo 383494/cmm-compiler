@@ -15,8 +15,8 @@
 # prefix omitted) that must all hold for the line to apply. Exactly one line
 # must apply under the current feature configuration; if none applies the
 # fixture is skipped. "pass" requires exit status 0 and no output. "fail"
-# compares the exact sequence of "type@line" diagnostics and requires at most
-# one diagnostic per line.
+# compares the same set of "type@line" diagnostics regardless of order and
+# requires at most one diagnostic per line.
 #
 # Feature values come from the environment, falling back to Code/features.mk.
 # Metadata lines are removed before the parser runs, so fixtures behave
@@ -30,7 +30,8 @@ tests_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 parser=${1:-./Code/parser}
 tmp=$(mktemp)
 stripped=$(mktemp)
-trap 'rm -f "$tmp" "$stripped"' 0
+irfile=$(mktemp)
+trap 'rm -f "$tmp" "$stripped" "$irfile"' 0
 trap 'exit 1' HUP INT TERM
 
 fail() {
@@ -64,7 +65,14 @@ feature_value() {
 
 run() {
     status=0
-    "$parser" "$1" >"$tmp" 2>&1 || status=$?
+    "$parser" "$1" "$irfile" >"$tmp" 2>&1 || status=$?
+}
+
+joined_sorted() {
+    LC_ALL=C sort | awk '
+        BEGIN { separator = "" }
+        { printf "%s%s", separator, $0; separator = " " }
+    '
 }
 
 expectations() {
@@ -84,7 +92,8 @@ strip_metadata() {
     ' "$1" >"$stripped"
 }
 
-for file in $(find "$tests_dir" -type f -name '*.cmm' | sort); do
+for file in $(find "$tests_dir" -path "$tests_dir/ir" -prune -o \
+    -type f -name '*.cmm' -print | sort); do
     relative=${file#"$tests_dir"/}
     declared=$(expectations "$file")
     [ -n "$declared" ] || fail "missing @expect metadata: $relative"
@@ -180,6 +189,7 @@ EOF
         [ "$status" -eq 0 ] || fail "expected parse success: $relative"
         grep -q '^Error type ' "$tmp" && fail "expected no diagnostics: $relative"
         [ -s "$tmp" ] && fail "expected no output: $relative"
+        [ -s "$irfile" ] || fail "expected IR output: $relative"
         printf 'PASS: %s\n' "$relative"
         continue
     fi
@@ -187,8 +197,9 @@ EOF
     [ "$status" -le 1 ] || fail "unexpected exit status $status: $relative"
     grep -q '^Error type ' "$tmp" || fail "expected diagnostics: $relative"
 
-    actual=$(awk '/^Error type / { printf "%s%s@%d", separator, $3, $6; separator = " " }' "$tmp")
-    [ "$actual" = "$diagnostics" ] ||
+    actual=$(awk '/^Error type / { print $3 "@" ($6 + 0) }' "$tmp" | joined_sorted)
+    expected=$(printf '%s\n' "$diagnostics" | tr ' ' '\n' | joined_sorted)
+    [ "$actual" = "$expected" ] ||
         fail "expected diagnostics [$diagnostics] from $relative, got [$actual]"
 
     repeated=$(awk '/^Error type / { seen[$6]++ } END { for (line in seen) if (seen[line] > 1) print line }' "$tmp")

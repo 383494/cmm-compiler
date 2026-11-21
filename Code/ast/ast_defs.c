@@ -1,20 +1,21 @@
 #include "ast_defs.h"
-#include "ast_ops.h"
+#include "ast_visitor.h"
 #include <stdlib.h>
 
-static void BaseAST_init(void* buf, int lineno, void (*free_node)(void*)) {
+static void BaseAST_init(void* buf, int lineno, void (*free_node)(void*), void (*accept_node)(void*, ASTVisitor*)) {
 	BaseAST* this = buf;
 	this->lineno = lineno;
 	this->free = free_node;
+	this->accept = accept_node;
 }
 
 void free_ast(void* node) {
 	CALLN((BaseAST*)node, free);
 }
 
-// converting DEQUE_T(T*) to DEQUE_T(BaseAST*) is strict-aliasing UB, but it just works
 void free_ast_list(void* list) {
-	DEQUE_T(BaseAST*) items = list;
+	// avoid strict-aliasing UB
+	auto items = TYPEPUN(DEQUE_T(BaseAST*), list);
 	if(items == NULL) return;
 	dq_foreach(items, i) {
 		free_ast(dq_at(items, i));
@@ -129,25 +130,23 @@ static void Exp_free(void* buf) {
 
 Program* Program_init(void* buf, int lineno, DEQUE_T(BaseDef*) ext_defs) {
 	Program* this = buf;
-	BaseAST_init(this, lineno, Program_free);
+	BaseAST_init(this, lineno, Program_free, Program_accept);
 	this->ext_defs = ext_defs;
 	return this;
 }
 
 SpecDef* SpecDef_init(void* buf, int lineno, BaseSpecifier* spec) {
 	SpecDef* this = buf;
-	BaseAST_init(this, lineno, SpecDef_free);
+	BaseAST_init(this, lineno, SpecDef_free, SpecDef_accept);
 	this->super.spec = spec;
-	this->super.ops = &sem_spec_def_ops;
 	return this;
 }
 
 VarInitDefs* VarInitDefs_init(void* buf, int lineno, BaseSpecifier* spec,
 							  DEQUE_T(UntypedVarDef*) var_decs) {
 	VarInitDefs* this = buf;
-	BaseAST_init(this, lineno, VarInitDefs_free);
+	BaseAST_init(this, lineno, VarInitDefs_free, VarInitDefs_accept);
 	this->super.spec = spec;
-	this->super.ops = &sem_var_init_defs_ops;
 	this->var_decs = var_decs;
 	return this;
 }
@@ -155,7 +154,7 @@ VarInitDefs* VarInitDefs_init(void* buf, int lineno, BaseSpecifier* spec,
 UntypedVarDef* UntypedVarDef_init(void* buf, int lineno, char* name,
 								  DEQUE_T(int) dims, Exp* opt_init) {
 	UntypedVarDef* this = buf;
-	BaseAST_init(this, lineno, UntypedVarDef_free);
+	BaseAST_init(this, lineno, UntypedVarDef_free, UntypedVarDef_accept);
 	this->name = name;
 	this->dims = dims;
 	this->opt_init = opt_init;
@@ -165,9 +164,8 @@ UntypedVarDef* UntypedVarDef_init(void* buf, int lineno, char* name,
 FunDec* FunDec_init(void* buf, int lineno, BaseSpecifier* spec, char* name,
 					DEQUE_T(ParamDec*) params, CompSt* opt_body) {
 	FunDec* this = buf;
-	BaseAST_init(this, lineno, FunDec_free);
+	BaseAST_init(this, lineno, FunDec_free, FunDec_accept);
 	this->super.spec = spec;
-	this->super.ops = &sem_fun_dec_ops;
 	this->name = name;
 	this->params = params;
 	this->opt_body = opt_body;
@@ -176,16 +174,14 @@ FunDec* FunDec_init(void* buf, int lineno, BaseSpecifier* spec, char* name,
 
 TypeSpecifier* TypeSpecifier_init(void* buf, int lineno, char* type) {
 	TypeSpecifier* this = buf;
-	BaseAST_init(this, lineno, TypeSpecifier_free);
-	this->super.ops = &sem_type_specifier_ops;
+	BaseAST_init(this, lineno, TypeSpecifier_free, TypeSpecifier_accept);
 	this->type = type;
 	return this;
 }
 
 StructDeclSpecifier* StructDeclSpecifier_init(void* buf, int lineno, char* tag) {
 	StructDeclSpecifier* this = buf;
-	BaseAST_init(this, lineno, StructDeclSpecifier_free);
-	this->super.ops = &sem_struct_decl_specifier_ops;
+	BaseAST_init(this, lineno, StructDeclSpecifier_free, StructDeclSpecifier_accept);
 	this->tag = tag;
 	return this;
 }
@@ -193,8 +189,7 @@ StructDeclSpecifier* StructDeclSpecifier_init(void* buf, int lineno, char* tag) 
 StructDefSpecifier* StructDefSpecifier_init(void* buf, int lineno, char* opt_tag,
 											DEQUE_T(BaseDef*) defs) {
 	StructDefSpecifier* this = buf;
-	BaseAST_init(this, lineno, StructDefSpecifier_free);
-	this->super.ops = &sem_struct_def_specifier_ops;
+	BaseAST_init(this, lineno, StructDefSpecifier_free, StructDefSpecifier_accept);
 	this->opt_tag = opt_tag;
 	this->defs = defs;
 	return this;
@@ -203,7 +198,7 @@ StructDefSpecifier* StructDefSpecifier_init(void* buf, int lineno, char* opt_tag
 ParamDec* ParamDec_init(void* buf, int lineno, BaseSpecifier* spec,
 						UntypedVarDef* var_dec) {
 	ParamDec* this = buf;
-	BaseAST_init(this, lineno, ParamDec_free);
+	BaseAST_init(this, lineno, ParamDec_free, ParamDec_accept);
 	this->spec = spec;
 	this->var_dec = var_dec;
 	return this;
@@ -211,16 +206,14 @@ ParamDec* ParamDec_init(void* buf, int lineno, BaseSpecifier* spec,
 
 ExpStmt* ExpStmt_init(void* buf, int lineno, Exp* exp) {
 	ExpStmt* this = buf;
-	BaseAST_init(this, lineno, ExpStmt_free);
-	this->super.ops = &sem_exp_stmt_ops;
+	BaseAST_init(this, lineno, ExpStmt_free, ExpStmt_accept);
 	this->exp = exp;
 	return this;
 }
 
 ReturnStmt* ReturnStmt_init(void* buf, int lineno, Exp* exp) {
 	ReturnStmt* this = buf;
-	BaseAST_init(this, lineno, ReturnStmt_free);
-	this->super.ops = &sem_return_stmt_ops;
+	BaseAST_init(this, lineno, ReturnStmt_free, ReturnStmt_accept);
 	this->exp = exp;
 	return this;
 }
@@ -228,8 +221,7 @@ ReturnStmt* ReturnStmt_init(void* buf, int lineno, Exp* exp) {
 CompSt* CompSt_init(void* buf, int lineno, DEQUE_T(BaseDef*) defs,
 					DEQUE_T(BaseStmt*) stmts) {
 	CompSt* this = buf;
-	BaseAST_init(this, lineno, CompSt_free);
-	this->super.ops = &sem_comp_st_ops;
+	BaseAST_init(this, lineno, CompSt_free, CompSt_accept);
 	this->defs = defs;
 	this->stmts = stmts;
 	return this;
@@ -238,8 +230,7 @@ CompSt* CompSt_init(void* buf, int lineno, DEQUE_T(BaseDef*) defs,
 IfStmt* IfStmt_init(void* buf, int lineno, Exp* cond, BaseStmt* then,
 					BaseStmt* opt_else) {
 	IfStmt* this = buf;
-	BaseAST_init(this, lineno, IfStmt_free);
-	this->super.ops = &sem_if_stmt_ops;
+	BaseAST_init(this, lineno, IfStmt_free, IfStmt_accept);
 	this->cond = cond;
 	this->then = then;
 	this->opt_else = opt_else;
@@ -248,8 +239,7 @@ IfStmt* IfStmt_init(void* buf, int lineno, Exp* cond, BaseStmt* then,
 
 WhileStmt* WhileStmt_init(void* buf, int lineno, Exp* cond, BaseStmt* body) {
 	WhileStmt* this = buf;
-	BaseAST_init(this, lineno, WhileStmt_free);
-	this->super.ops = &sem_while_stmt_ops;
+	BaseAST_init(this, lineno, WhileStmt_free, WhileStmt_accept);
 	this->cond = cond;
 	this->body = body;
 	return this;
@@ -257,8 +247,7 @@ WhileStmt* WhileStmt_init(void* buf, int lineno, Exp* cond, BaseStmt* body) {
 
 Exp* Exp_init(void* buf, int lineno, ExpKind kind) {
 	Exp* this = buf;
-	BaseAST_init(this, lineno, Exp_free);
+	BaseAST_init(this, lineno, Exp_free, Exp_accept);
 	this->kind = kind;
-	this->ops = sem_exp_ops_for_kind(kind);
 	return this;
 }

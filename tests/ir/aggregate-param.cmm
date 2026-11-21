@@ -1,0 +1,18 @@
+int bump(int bump_values[3]) {
+  bump_values[0] = bump_values[0] + 1;
+  return bump_values[0];
+}
+
+int sum(int sum_values[3]) {
+  return sum_values[0] + sum_values[1] + sum_values[2];
+}
+
+int main() {
+  int numbers[3];
+  numbers[0] = 1;
+  numbers[1] = 2;
+  numbers[2] = 3;
+  write(bump(numbers));
+  write(sum(numbers));
+  return 0;
+}

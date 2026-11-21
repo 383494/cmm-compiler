@@ -1,0 +1,19 @@
+int main() {
+  int index;
+  int total;
+  index = 0;
+  total = 0;
+  while (index < 5) {
+    total = total + index;
+    index = index + 1;
+  }
+  write(total);
+  if (total == 10) write(1); else write(0);
+  if (total != 10) write(2);
+  if (total > 9) write(3);
+  if (total >= 10) write(4);
+  if (total < 11) write(5);
+  if (total <= 10) write(6);
+  if (!(total == 10)) write(7); else write(8);
+  return 0;
+}

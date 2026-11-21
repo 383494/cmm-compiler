@@ -1,0 +1,19 @@
+int factorial(int fact_n) {
+  if (fact_n <= 1) {
+    return 1;
+  }
+  return fact_n * factorial(fact_n - 1);
+}
+
+int fibonacci(int fib_n) {
+  if (fib_n < 2) {
+    return fib_n;
+  }
+  return fibonacci(fib_n - 1) + fibonacci(fib_n - 2);
+}
+
+int main() {
+  write(factorial(5));
+  write(fibonacci(7));
+  return 0;
+}

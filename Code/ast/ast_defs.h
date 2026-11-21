@@ -1,9 +1,12 @@
 #pragma once
 #include "utils/common.h"
 
+typedef struct ASTVisitor ASTVisitor;
+
 typedef struct BaseAST {
 	int lineno;
-	void (*free)(void* this);   // recursively free this and its children
+	void (*free)(void* this);                          // recursively free this and its children
+	void (*accept)(void* this, ASTVisitor* visitor);   // visitor pattern: dispatch to visitor
 } BaseAST;
 
 #define DEF_AST(parent, name, ...) \
@@ -14,11 +17,6 @@ typedef struct BaseAST {
 
 #define DECL_AST(parent, name, ...) \
 	typedef struct name name;
-
-typedef struct DefOps DefOps;
-typedef struct SpecOps SpecOps;
-typedef struct StmtOps StmtOps;
-typedef struct ExpOps ExpOps;
 
 #define EXP_KINDS(_) \
 	_(ID)            \
@@ -51,23 +49,23 @@ typedef enum {
 
 #define ASTs(_)                                                                   \
 	_(BaseAST, Program, DEQUE_T(BaseDef*) ext_defs;)                              \
-	_(BaseAST, BaseDef, BaseSpecifier* spec; const DefOps* ops;)                  \
+	_(BaseAST, BaseDef, BaseSpecifier* spec;)                                     \
 	_(BaseDef, SpecDef, ;)                                                        \
 	_(BaseDef, VarInitDefs, DEQUE_T(UntypedVarDef*) var_decs;)                    \
 	_(BaseAST, UntypedVarDef, char* name; DEQUE_T(int) dims; Exp * opt_init;)     \
 	_(BaseDef, FunDec, char* name; DEQUE_T(ParamDec*) params; CompSt * opt_body;) \
-	_(BaseAST, BaseSpecifier, const SpecOps* ops;)                                \
+	_(BaseAST, BaseSpecifier, ;)                                                  \
 	_(BaseSpecifier, TypeSpecifier, char* type;)                                  \
 	_(BaseSpecifier, StructDeclSpecifier, char* tag;)                             \
 	_(BaseSpecifier, StructDefSpecifier, char* opt_tag; DEQUE_T(BaseDef*) defs;)  \
 	_(BaseAST, ParamDec, BaseSpecifier* spec; UntypedVarDef * var_dec;)           \
-	_(BaseAST, BaseStmt, const StmtOps* ops;)                                     \
+	_(BaseAST, BaseStmt, ;)                                                       \
 	_(BaseStmt, ExpStmt, Exp* exp;)                                               \
 	_(BaseStmt, ReturnStmt, Exp* exp;)                                            \
 	_(BaseStmt, CompSt, DEQUE_T(BaseDef*) defs; DEQUE_T(BaseStmt*) stmts;)        \
 	_(BaseStmt, IfStmt, Exp* cond; BaseStmt * then; BaseStmt * opt_else;)         \
 	_(BaseStmt, WhileStmt, Exp* cond; BaseStmt * body;)                           \
-	_(BaseAST, Exp, ExpKind kind; const ExpOps* ops; char* name; int int_val;     \
+	_(BaseAST, Exp, ExpKind kind; char* name; int int_val;                        \
 	  float float_val;                                                            \
 	  Exp * lhs;                                                                  \
 	  Exp * rhs;                                                                  \

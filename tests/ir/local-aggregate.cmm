@@ -1,0 +1,13 @@
+int sum_local(int seed) {
+  int local[3];
+  local[0] = seed;
+  local[1] = seed + 1;
+  local[2] = seed + 2;
+  return local[0] + local[1] + local[2];
+}
+
+int main() {
+  write(sum_local(4));
+  write(sum_local(10));
+  return 0;
+}

@@ -1,0 +1,16 @@
+struct Pair {
+  int first;
+  int second;
+};
+
+int first_of(struct Pair value) {
+  return value.first;
+}
+
+int main() {
+  struct Pair pair;
+  pair.first = 4;
+  pair.second = 9;
+  write(first_of(pair));
+  return 0;
+}
