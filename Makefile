@@ -3,7 +3,7 @@ TYPST	?= typst
 ZIP		?= zip
 GIT		?= git
 
-.PHONY: all test zip
+.PHONY: all test llvm-test zip
 
 all:
 	$(MAKE) -C Code
@@ -11,8 +11,10 @@ all:
 test:
 	$(MAKE) -C Code test
 
+llvm-test:
+	$(MAKE) -C Code llvm-test
+
 zip:
-	$(MAKE) -C Code clean
 	$(TYPST) compile docs/report.typ report.pdf
 	rm -f output.zip
 	$(GIT) ls-files -z --cached --others --exclude-standard -- Code README.md | \

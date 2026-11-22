@@ -43,6 +43,9 @@ test: $(PARSER)
 	cd .. && $(foreach v,$(FEATURE_VARS),$(v)=$($(v))) sh tests/run.sh Code/$(PARSER)
 	cd .. && $(foreach v,$(FEATURE_VARS),$(v)=$($(v))) sh tests/ir/run.sh Code/$(PARSER)
 
+llvm-test: $(PARSER)
+	cd .. && $(foreach v,$(FEATURE_VARS),$(v)=$($(v))) CMM_TEST_BACKEND=llvm sh tests/ir/run.sh Code/$(PARSER)
+
 
 
 $(BUILD):
@@ -109,5 +112,5 @@ clean:
 -include $(DEPFILES)
 
 .DELETE_ON_ERROR:
-.PHONY: all clean test
+.PHONY: all clean test llvm-test
 

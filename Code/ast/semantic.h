@@ -1,8 +1,10 @@
 #pragma once
 
 #include "ast/ast_defs.h"
+#include "ir/types.h"
 
 typedef struct Type Type;
+typedef struct TypeTable TypeTable;
 typedef struct StructInfo StructInfo;
 typedef struct VarInfo VarInfo;
 typedef struct FuncInfo FuncInfo;
@@ -25,6 +27,7 @@ struct FuncInfo {
 	Type *ret;
 	DEQUE_T(Type *) param_types;
 	bool defined;
+	bool is_builtin;
 	int decl_line;
 };
 
@@ -41,6 +44,11 @@ typedef struct {
 // semantic_module_free().
 SemanticModule *semantic_analyze(Program *program);
 void semantic_module_free(SemanticModule *module);
+
+// Transfers ownership of the type table to the caller. Semantic tables remain
+// valid as long as the caller keeps the table alive.
+TypeTable *semantic_take_types(SemanticModule *module);
+TypePolicy semantic_type_policy(const SemanticModule *module);
 
 const ExprInfo *semantic_expr_info(const SemanticModule *module,
 								   const Exp *exp);

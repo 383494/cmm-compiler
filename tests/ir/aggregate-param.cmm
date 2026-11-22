@@ -16,3 +16,4 @@ int main() {
   write(sum(numbers));
   return 0;
 }
+// @requires[ARRAY_PARAMS=1]

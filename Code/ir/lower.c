@@ -20,8 +20,7 @@ typedef struct {
 
 typedef struct {
 	VarInfo *var;
-	CirValue *slot;
-	Exp *init;
+	CirValue *value;
 	Type *type;
 } GlobalWork;
 
@@ -73,20 +72,34 @@ static const char *new_storage_name(Lower *lower, const char *base) {
 }
 
 static CirValue *new_temp(Lower *lower, Type *type) {
-	return cir_value_new(lower->module, CIR_VAL_TEMP, new_temp_name(lower), type);
+	return cir_value_new(lower->module, CIR_VAL_TEMP, new_temp_name(lower), type, NULL);
 }
 
-static CirValue *new_addr(Lower *lower, Type *type) {
-	return cir_value_new(lower->module, CIR_VAL_ADDR, new_temp_name(lower), type);
+static CirValue *new_addr(Lower *lower, Type *pointee) {
+	return cir_value_new(lower->module, CIR_VAL_ADDR, new_temp_name(lower), type_ptr(lower->module->types), pointee);
 }
 
 static CirValue *new_const_int(Lower *lower, int value) {
 	char *text = cir_format(lower->module, "#%d", value);
-	return cir_value_new(lower->module, CIR_VAL_CONST, text, NULL);
+	CirValue *constant = cir_value_new(
+		lower->module, CIR_VAL_CONST, text, type_int(lower->module->types), NULL);
+	constant->bits = (unsigned)value;
+	return constant;
+}
+
+static CirValue *new_const_float(Lower *lower, float value) {
+	unsigned bits = 0;
+	memcpy(&bits, &value, sizeof bits);
+	char *text = cir_format(lower->module, "#f%08x", bits);
+	CirValue *constant = cir_value_new(
+		lower->module, CIR_VAL_CONST, text, type_float(lower->module->types), NULL);
+	constant->bits = bits;
+	return constant;
 }
 
 static CirValue *new_slot(Lower *lower, const char *base, Type *type) {
-	CirValue *slot = cir_value_new(lower->module, CIR_VAL_SLOT, new_storage_name(lower, base), type);
+	CirValue *slot = cir_value_new(
+		lower->module, CIR_VAL_SLOT, new_storage_name(lower, base), type_ptr(lower->module->types), type);
 	CirInst *inst = cir_inst_new(lower->module, CIR_ALLOCA);
 	inst->result = slot;
 	inst->type = type;
@@ -187,6 +200,7 @@ static CirValue *bind_param(Lower *lower, const ParamDec *param) {
 		lower->module,
 		is_aggregate(var->type) ? CIR_VAL_ADDR : CIR_VAL_SLOT,
 		new_storage_name(lower, var->name),
+		type_ptr(lower->module->types),
 		var->type);
 	dq_push_back_handle(lower->fn->params, value);
 	bind_var(lower, var, value);
@@ -196,7 +210,7 @@ static CirValue *bind_param(Lower *lower, const ParamDec *param) {
 static void bind_globals(Lower *lower) {
 	dq_foreach(lower->globals, i) {
 		GlobalWork *global = &dq_at(lower->globals, i);
-		bind_var(lower, global->var, global->slot);
+		bind_var(lower, global->var, global->value);
 	}
 }
 
@@ -204,10 +218,8 @@ static CirValue *name_address(Lower *lower, CirValue *value) {
 	if(value == NULL) {
 		return NULL;
 	}
-	if(value->kind == CIR_VAL_SLOT) {
-		return value;
-	}
-	if(value->kind == CIR_VAL_ADDR) {
+	if(value->kind == CIR_VAL_SLOT || value->kind == CIR_VAL_ADDR ||
+	   value->kind == CIR_VAL_GLOBAL) {
 		return value;
 	}
 	lower_error(lower, "expression is not addressable");
@@ -218,13 +230,22 @@ static CirValue *lower_load(Lower *lower, CirValue *address) {
 	if(address == NULL) {
 		return new_const_int(lower, 0);
 	}
-	CirValue *value = new_temp(lower, address->type);
+	if(address->pointee == NULL || is_aggregate(address->pointee)) {
+		lower_error(lower, "aggregate load");
+		return new_const_int(lower, 0);
+	}
+	CirValue *value = new_temp(lower, address->pointee);
 	CirInst *inst = cir_inst_new(lower->module, CIR_LOAD);
 	inst->result = value;
 	inst->a = address;
+	inst->type = address->pointee;
 	append(lower, inst);
 	return value;
 }
+
+static void lower_aggregate_store(Lower *lower, Type *dst_type,
+								  CirValue *dst_addr, Type *src_type,
+								  CirValue *src_addr);
 
 static void lower_store(Lower *lower, CirValue *address, CirValue *value,
 						Type *type) {
@@ -233,11 +254,11 @@ static void lower_store(Lower *lower, CirValue *address, CirValue *value,
 		return;
 	}
 	if(is_aggregate(type)) {
-		CirInst *inst = cir_inst_new(lower->module, CIR_COPY);
-		inst->a = address;
-		inst->b = value;
-		inst->type = type;
-		append(lower, inst);
+		if(value->pointee == NULL || !is_aggregate(value->pointee)) {
+			lower_error(lower, "aggregate store needs an aggregate address");
+			return;
+		}
+		lower_aggregate_store(lower, type, address, value->pointee, value);
 		return;
 	}
 	CirInst *inst = cir_inst_new(lower->module, CIR_STORE);
@@ -245,6 +266,166 @@ static void lower_store(Lower *lower, CirValue *address, CirValue *value,
 	inst->b = value;
 	inst->type = type;
 	append(lower, inst);
+}
+
+typedef struct {
+	unsigned offset;
+	Type *type;
+} Leaf;
+
+static void collect_array_leaves(Type *type, unsigned base,
+								 DEQUE_T(Leaf) *leaves) {
+	if(type == NULL || type->kind != TY_ARRAY) {
+		return;
+	}
+	unsigned stride = type_size(type->elem);
+	for(int i = 0; i < type->length; ++i) {
+		unsigned offset = base + (unsigned)i * stride;
+		if(type->elem->kind == TY_ARRAY) {
+			collect_array_leaves(type->elem, offset, leaves);
+		} else {
+			Leaf leaf = {.offset = offset, .type = type->elem};
+			dq_push_back_handle(*leaves, leaf);
+		}
+	}
+}
+
+static CirValue *lower_offset_addr(Lower *lower, CirValue *base,
+								   Type *pointee, unsigned offset) {
+	CirValue *result = new_addr(lower, pointee);
+	CirInst *inst = cir_inst_new(lower->module, CIR_GEP);
+	inst->result = result;
+	inst->a = base;
+	inst->b = NULL;
+	inst->type = pointee;
+	inst->offset = (int)offset;
+	append(lower, inst);
+	return result;
+}
+
+static void lower_raw_copy(Lower *lower, Type *type, CirValue *dst,
+						   CirValue *src) {
+	CirInst *inst = cir_inst_new(lower->module, CIR_COPY);
+	inst->a = dst;
+	inst->b = src;
+	inst->type = type;
+	append(lower, inst);
+}
+
+static void lower_copy_scalar(Lower *lower, Type *dst_type, CirValue *dst,
+							  Type *src_type, CirValue *src) {
+	if(dst_type->kind != src_type->kind) {
+		lower_error(lower, "incompatible scalar conversion");
+		return;
+	}
+	CirValue *value = lower_load(lower, src);
+	lower_store(lower, dst, value, dst_type);
+}
+
+static void lower_zero(Lower *lower, Type *type, CirValue *address) {
+	if(type == NULL) {
+		lower_error(lower, "zero store with missing type");
+		return;
+	}
+	if(type->kind == TY_STRUCT) {
+		if(type->struc == NULL) {
+			lower_error(lower, "zero store with incomplete struct");
+			return;
+		}
+		dq_foreach(type->struc->fields, i) {
+			StructField *field = &dq_at(type->struc->fields, i);
+			CirValue *field_addr = lower_offset_addr(
+				lower, address, field->type, field->offset);
+			lower_zero(lower, field->type, field_addr);
+		}
+		return;
+	}
+	if(type->kind == TY_ARRAY) {
+		unsigned stride = type_size(type->elem);
+		for(int i = 0; i < type->length; ++i) {
+			CirValue *element = lower_offset_addr(
+				lower, address, type->elem, (unsigned)i * stride);
+			lower_zero(lower, type->elem, element);
+		}
+		return;
+	}
+	CirValue *zero = type->kind == TY_FLOAT
+						 ? new_const_float(lower, 0.0f)
+						 : new_const_int(lower, 0);
+	lower_store(lower, address, zero, type);
+}
+
+static void lower_convert_pair(Lower *lower, Type *dst_type, CirValue *dst_addr,
+							   Type *src_type, CirValue *src_addr) {
+	if(types_layout_equal(dst_type, src_type)) {
+		if(is_aggregate(dst_type)) {
+			lower_raw_copy(lower, dst_type, dst_addr, src_addr);
+		} else {
+			lower_copy_scalar(lower, dst_type, dst_addr, src_type, src_addr);
+		}
+		return;
+	}
+	if(dst_type->kind == TY_STRUCT && src_type->kind == TY_STRUCT) {
+		if(dst_type->struc == NULL || src_type->struc == NULL ||
+		   dq_len(dst_type->struc->fields) !=
+			   dq_len(src_type->struc->fields)) {
+			lower_error(lower, "incompatible struct conversion");
+			return;
+		}
+		dq_foreach(dst_type->struc->fields, i) {
+			StructField *dst_field = &dq_at(dst_type->struc->fields, i);
+			StructField *src_field = &dq_at(src_type->struc->fields, i);
+			CirValue *dst_field_addr = lower_offset_addr(
+				lower, dst_addr, dst_field->type, dst_field->offset);
+			CirValue *src_field_addr = lower_offset_addr(
+				lower, src_addr, src_field->type, src_field->offset);
+			lower_convert_pair(lower, dst_field->type, dst_field_addr, src_field->type, src_field_addr);
+		}
+		return;
+	}
+	if(dst_type->kind == TY_ARRAY && src_type->kind == TY_ARRAY) {
+		DEQUE_T(Leaf) dst_leaves = NULL;
+		DEQUE_T(Leaf) src_leaves = NULL;
+		collect_array_leaves(dst_type, 0, &dst_leaves);
+		collect_array_leaves(src_type, 0, &src_leaves);
+		size_t count = dq_len(dst_leaves);
+		if(dq_len(src_leaves) < count) {
+			count = dq_len(src_leaves);
+		}
+		for(size_t i = 0; i < count; ++i) {
+			Leaf *dst_leaf = &dq_at(dst_leaves, i);
+			Leaf *src_leaf = &dq_at(src_leaves, i);
+			CirValue *dst_leaf_addr = lower_offset_addr(
+				lower, dst_addr, dst_leaf->type, dst_leaf->offset);
+			CirValue *src_leaf_addr = lower_offset_addr(
+				lower, src_addr, src_leaf->type, src_leaf->offset);
+			lower_convert_pair(lower, dst_leaf->type, dst_leaf_addr, src_leaf->type, src_leaf_addr);
+		}
+		for(size_t i = count; i < dq_len(dst_leaves); ++i) {
+			Leaf *dst_leaf = &dq_at(dst_leaves, i);
+			CirValue *dst_leaf_addr = lower_offset_addr(
+				lower, dst_addr, dst_leaf->type, dst_leaf->offset);
+			lower_zero(lower, dst_leaf->type, dst_leaf_addr);
+		}
+		dq_free_handle(dst_leaves);
+		dq_free_handle(src_leaves);
+		return;
+	}
+	lower_copy_scalar(lower, dst_type, dst_addr, src_type, src_addr);
+}
+
+static void lower_aggregate_store(Lower *lower, Type *dst_type,
+								  CirValue *dst_addr, Type *src_type,
+								  CirValue *src_addr) {
+	if(types_layout_equal(dst_type, src_type)) {
+		lower_raw_copy(lower, dst_type, dst_addr, src_addr);
+		return;
+	}
+	if(dst_type->kind != src_type->kind) {
+		lower_error(lower, "incompatible aggregate assignment");
+		return;
+	}
+	lower_convert_pair(lower, dst_type, dst_addr, src_type, src_addr);
 }
 
 static CirValue *lower_exp(Lower *lower, Exp *exp);
@@ -261,17 +442,18 @@ static CirValue *lower_subscript_addr(Lower *lower, Exp *exp) {
 	if(base == NULL) {
 		return NULL;
 	}
-	if(base->type == NULL || base->type->kind != TY_ARRAY) {
+	if(base->pointee == NULL || base->pointee->kind != TY_ARRAY) {
 		lower_error(lower, "subscript applied to a non-array");
 		return NULL;
 	}
+	Type *array = base->pointee;
 	CirValue *index = lower_value(lower, exp->rhs);
-	CirValue *result = new_addr(lower, base->type->elem);
+	CirValue *result = new_addr(lower, array->elem);
 	CirInst *inst = cir_inst_new(lower->module, CIR_GEP);
 	inst->result = result;
 	inst->a = base;
 	inst->b = index;
-	inst->type = base->type->elem;
+	inst->type = array->elem;
 	inst->offset = 0;
 	append(lower, inst);
 	return result;
@@ -282,18 +464,19 @@ static CirValue *lower_member_addr(Lower *lower, Exp *exp) {
 	if(base == NULL) {
 		return NULL;
 	}
-	if(base->type == NULL || base->type->kind != TY_STRUCT ||
-	   base->type->struc == NULL) {
+	if(base->pointee == NULL || base->pointee->kind != TY_STRUCT ||
+	   base->pointee->struc == NULL) {
 		lower_error(lower, "member access on a non-struct");
 		return NULL;
 	}
+	Type *structure = base->pointee;
 	const ExprInfo *info = semantic_expr_info(lower->semantic, exp);
 	if(info == NULL || info->field_index < 0 ||
-	   (size_t)info->field_index >= dq_len(base->type->struc->fields)) {
+	   (size_t)info->field_index >= dq_len(structure->struc->fields)) {
 		lower_error(lower, "missing struct member information");
 		return NULL;
 	}
-	StructField *field = &dq_at(base->type->struc->fields,
+	StructField *field = &dq_at(structure->struc->fields,
 								(size_t)info->field_index);
 	CirValue *result = new_addr(lower, field->type);
 	CirInst *inst = cir_inst_new(lower->module, CIR_GEP);
@@ -427,25 +610,6 @@ static CirValue *lower_call(Lower *lower, Exp *exp) {
 		lower_error(lower, "missing function information");
 		return new_const_int(lower, 0);
 	}
-	if(strcmp(func->name, "read") == 0) {
-		CirValue *result = new_temp(lower, func->ret);
-		CirInst *inst = cir_inst_new(lower->module, CIR_CALL);
-		inst->result = result;
-		inst->callee = cir_strdup(lower->module, func->name);
-		append(lower, inst);
-		return result;
-	}
-	if(strcmp(func->name, "write") == 0) {
-		CirValue *argument = new_const_int(lower, 0);
-		if(!dq_empty(exp->args)) {
-			argument = lower_value(lower, dq_front(exp->args));
-		}
-		CirInst *inst = cir_inst_new(lower->module, CIR_CALL);
-		inst->callee = cir_strdup(lower->module, func->name);
-		dq_push_back_handle(inst->args, argument);
-		append(lower, inst);
-		return new_const_int(lower, 0);
-	}
 	if(is_aggregate(func->ret)) {
 		lower_error(lower, "aggregate return values are not supported");
 		return new_const_int(lower, 0);
@@ -453,6 +617,7 @@ static CirValue *lower_call(Lower *lower, Exp *exp) {
 
 	CirInst *inst = cir_inst_new(lower->module, CIR_CALL);
 	inst->callee = cir_strdup(lower->module, func->name);
+	inst->is_builtin = func->is_builtin;
 	dq_foreach(exp->args, i) {
 		CirValue *argument = lower_exp(lower, dq_at(exp->args, i));
 		if(argument == NULL) {
@@ -485,7 +650,7 @@ static CirValue *lower_exp(Lower *lower, Exp *exp) {
 	case EXP_INT:
 		return new_const_int(lower, exp->int_val);
 	case EXP_FLOAT:
-		return new_const_int(lower, (int)exp->float_val);
+		return new_const_float(lower, exp->float_val);
 	case EXP_ASSIGN: {
 		CirValue *address = lower_lvalue_addr(lower, exp->lhs);
 		CirValue *value = lower_exp(lower, exp->rhs);
@@ -523,14 +688,17 @@ static CirValue *lower_exp(Lower *lower, Exp *exp) {
 	}
 	case EXP_NEG: {
 		CirValue *operand = lower_value(lower, exp->lhs);
-		if(operand != NULL && operand->kind == CIR_VAL_CONST) {
+		if(type != NULL && type->kind == TY_INT && operand != NULL &&
+		   operand->kind == CIR_VAL_CONST) {
 			long value = strtol(operand->name + 1, NULL, 10);
 			return new_const_int(lower, (int)-value);
 		}
 		CirValue *result = new_temp(lower, type);
 		CirInst *inst = cir_inst_new(lower->module, CIR_BIN);
 		inst->result = result;
-		inst->a = new_const_int(lower, 0);
+		inst->a = type != NULL && type->kind == TY_FLOAT
+					  ? new_const_float(lower, 0.0f)
+					  : new_const_int(lower, 0);
 		inst->b = operand;
 		inst->type = type;
 		inst->bin = CIR_SUB;
@@ -714,22 +882,6 @@ static void lower_function(Lower *lower, FunDec *ast, CirFunction *function) {
 		bind_param(lower, dq_at(ast->params, i));
 	}
 
-	if(strcmp(ast->name, "main") == 0) {
-		dq_foreach(lower->globals, i) {
-			GlobalWork *global = &dq_at(lower->globals, i);
-			CirInst *alloca = cir_inst_new(lower->module, CIR_ALLOCA);
-			alloca->result = global->slot;
-			alloca->type = global->type;
-			dq_push_back_handle(lower->entry_allocas, alloca);
-			if(global->init != NULL) {
-				CirValue *value = lower_exp(lower, global->init);
-				lower_store(lower, global->slot, value, global->type);
-			} else if(!is_aggregate(global->type)) {
-				lower_store(lower, global->slot, new_const_int(lower, 0), global->type);
-			}
-		}
-	}
-
 	lower_compst(lower, ast->opt_body);
 	if(!terminated(lower)) {
 		emit_ret(lower, new_const_int(lower, 0));
@@ -742,11 +894,26 @@ static void lower_function(Lower *lower, FunDec *ast, CirFunction *function) {
 	lower->cur = NULL;
 }
 
-CirModule *cir_lower(const SemanticModule *semantic, Program *program) {
+static Type *lower_function_signature(Lower *lower, const FuncInfo *info) {
+	DEQUE_T(Type *) params = NULL;
+	dq_foreach(info->param_types, i) {
+		dq_push_back_handle(params, dq_at(info->param_types, i));
+	}
+	Type *sig = type_func(lower->module->types, info->ret, params);
+	dq_free_handle(params);
+	return sig;
+}
+
+CirModule *cir_lower(SemanticModule *semantic, Program *program) {
 	if(semantic == NULL || program == NULL) {
 		return NULL;
 	}
-	CirModule *module = cir_module_new();
+	TypeTable *types = semantic_take_types(semantic);
+	if(types == NULL) {
+		return NULL;
+	}
+	CirModule *module = cir_module_new(types);
+	module->policy = semantic_type_policy(semantic);
 	Lower lower = {
 		.base = lower_visitor,
 		.semantic = semantic,
@@ -771,16 +938,15 @@ CirModule *cir_lower(const SemanticModule *semantic, Program *program) {
 			if(info == NULL || info->storage != VAR_GLOBAL) {
 				continue;
 			}
-			CirValue *slot = cir_value_new(
-				module, CIR_VAL_SLOT, new_storage_name(&lower, info->name), info->type);
+			CirValue *value = cir_value_new(
+				module, CIR_VAL_GLOBAL, new_storage_name(&lower, info->name), type_ptr(types), info->type);
 			GlobalWork global = {
 				.var = (VarInfo *)info,
-				.slot = slot,
-				.init = var->opt_init,
+				.value = value,
 				.type = info->type,
 			};
 			dq_push_back_handle(lower.globals, global);
-			cir_global_new(module, slot->name, info->type, slot);
+			cir_global_new(module, value->name, info->type, value, NULL, CIR_LINK_INTERNAL);
 		}
 	}
 
@@ -802,24 +968,20 @@ CirModule *cir_lower(const SemanticModule *semantic, Program *program) {
 			lower_error(&lower, "missing function information for '%s'", function->name);
 			continue;
 		}
-		CirFunction *cir = cir_function_new(module, function->name, info->ret);
+		Type *sig = lower_function_signature(&lower, info);
+		CirFunction *cir = cir_function_new(
+			module, function->name, info->ret, sig, CIR_LINK_INTERNAL);
 		CirBlock *entry = cir_block_new(module, cir, ".entry");
 		cir->entry = entry;
 		FunctionWork item = {.ast = function, .cir = cir};
 		dq_push_back_handle(work, item);
 	}
 
-	// main first: its prelude establishes every global address in the MMC
-	// target before another function's symbols are parsed.
-	for(int pass = 0; pass < 2; ++pass) {
-		dq_foreach(work, i) {
-			FunctionWork *item = &dq_at(work, i);
-			bool is_main = strcmp(item->ast->name, "main") == 0;
-			if((pass == 0) != is_main) {
-				continue;
-			}
-			lower_function(&lower, item->ast, item->cir);
-		}
+	// Lower in source order. Backends choose their own emission order; CIR
+	// itself must not depend on MMC's main prelude.
+	dq_foreach(work, i) {
+		FunctionWork *item = &dq_at(work, i);
+		lower_function(&lower, item->ast, item->cir);
 	}
 
 	dq_free_handle(work);

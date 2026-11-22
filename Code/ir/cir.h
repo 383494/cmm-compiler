@@ -15,17 +15,27 @@ typedef struct CirValue CirValue;
 typedef struct CirGlobal CirGlobal;
 
 typedef enum {
-	CIR_VAL_TEMP,    // scalar temporary
-	CIR_VAL_ADDR,    // computed address
-	CIR_VAL_CONST,   // literal, including #0
-	CIR_VAL_SLOT,    // named scalar or aggregate storage
+	CIR_VAL_TEMP,     // scalar temporary
+	CIR_VAL_ADDR,     // computed address
+	CIR_VAL_CONST,    // literal, including #0
+	CIR_VAL_SLOT,     // named local storage
+	CIR_VAL_GLOBAL,   // named global storage
 } CirValueKind;
+
+typedef enum {
+	CIR_LINK_EXTERNAL,
+	CIR_LINK_INTERNAL,
+} CirLinkage;
 
 struct CirValue {
 	unsigned id;
 	const char *name;
 	Type *type;
 	CirValueKind kind;
+	union {
+		Type *pointee;   // SLOT, ADDR, GLOBAL: storage/element type
+		unsigned bits;   // CONST: literal payload
+	};
 };
 
 typedef enum {
@@ -63,13 +73,24 @@ struct CirInst {
 	CirValue *a;
 	CirValue *b;
 	Type *type;
-	CirBinOp bin;
-	CirCmp cmp;
-	const char *callee;
-	DEQUE_T(CirValue *) args;
-	CirBlock *true_block;
-	CirBlock *false_block;
-	int offset;
+	union {
+		struct {
+			CirBinOp bin;   // CIR_BIN
+		};
+		struct {
+			CirCmp cmp;              // CIR_CONDBR predicate
+			CirBlock *true_block;    // CIR_BR / CIR_CONDBR
+			CirBlock *false_block;   // CIR_CONDBR
+		};
+		struct {
+			const char *callee;   // CIR_CALL
+			bool is_builtin;
+			DEQUE_T(CirValue *) args;
+		};
+		struct {
+			int offset;   // CIR_GEP byte offset
+		};
+	};
 };
 
 struct CirBlock {
@@ -82,6 +103,8 @@ struct CirFunction {
 	unsigned id;
 	const char *name;
 	Type *ret;
+	Type *sig;
+	CirLinkage linkage;
 	DEQUE_T(CirValue *) params;
 	DEQUE_T(CirBlock *) blocks;
 	CirBlock *entry;
@@ -90,33 +113,41 @@ struct CirFunction {
 struct CirGlobal {
 	const char *name;
 	Type *type;
-	CirValue *slot;
+	CirValue *value;
+	CirValue *initializer;
+	CirLinkage linkage;
 };
 
 struct CirModule {
+	TypeTable *types;
+	TypePolicy policy;
 	DEQUE_T(CirGlobal) globals;
 	DEQUE_T(CirFunction *) functions;
+	DEQUE_T(CirValue *) values;
 	DEQUE_T(void *) owned;
 	unsigned next_value;
 	unsigned next_block;
 	unsigned next_function;
+	unsigned opt_level;   // selected for future passes; no pass runs yet
 };
 
-CirModule *cir_module_new(void);
+CirModule *cir_module_new(TypeTable *types);
 void cir_module_free(CirModule *module);
 
 void *cir_alloc(CirModule *module, size_t size);
 char *cir_strdup(CirModule *module, const char *text);
 char *cir_format(CirModule *module, const char *format, ...);
 
-CirFunction *cir_function_new(CirModule *module, const char *name, Type *ret);
+CirFunction *cir_function_new(CirModule *module, const char *name, Type *ret,
+							  Type *sig, CirLinkage linkage);
 CirBlock *cir_block_new(CirModule *module, CirFunction *function,
 						const char *name);
 CirValue *cir_value_new(CirModule *module, CirValueKind kind,
-						const char *name, Type *type);
+						const char *name, Type *type, Type *pointee);
 CirInst *cir_inst_new(CirModule *module, CirOp op);
 CirGlobal *cir_global_new(CirModule *module, const char *name, Type *type,
-						  CirValue *slot);
+						  CirValue *value, CirValue *initializer,
+						  CirLinkage linkage);
 
 void cir_dump(FILE *out, const CirModule *module);
 bool cir_verify(const CirModule *module, FILE *err);

@@ -4,9 +4,12 @@
 
 struct TypeTable {
 	DEQUE_T(void *) blocks;
+	DEQUE_T(Type *) types;
 	DEQUE_T(StructInfo *) structs;
+	Type *void_type;
 	Type *int_type;
 	Type *float_type;
+	Type *ptr_type;
 };
 
 static void *table_alloc(TypeTable *table, size_t size) {
@@ -23,6 +26,7 @@ static Type *new_type(TypeTable *table, TypeKind kind) {
 	type->kind = kind;
 	type->size = 4;
 	type->align = 4;
+	dq_push_back_handle(table->types, type);
 	return type;
 }
 
@@ -31,8 +35,12 @@ TypeTable *type_table_create(void) {
 	if(table == NULL) {
 		abort();
 	}
+	table->void_type = new_type(table, TY_VOID);
+	table->void_type->size = 0;
+	table->void_type->align = 1;
 	table->int_type = new_type(table, TY_INT);
 	table->float_type = new_type(table, TY_FLOAT);
+	table->ptr_type = new_type(table, TY_PTR);
 	return table;
 }
 
@@ -40,6 +48,13 @@ void type_table_destroy(TypeTable *table) {
 	if(table == NULL) {
 		return;
 	}
+	dq_foreach(table->types, i) {
+		Type *type = dq_at(table->types, i);
+		if(type->kind == TY_FUNC) {
+			dq_free_handle(type->func.params);
+		}
+	}
+	dq_free_handle(table->types);
 	dq_foreach(table->structs, i) {
 		StructInfo *info = dq_at(table->structs, i);
 		dq_free_handle(info->fields);
@@ -52,6 +67,10 @@ void type_table_destroy(TypeTable *table) {
 	free(table);
 }
 
+Type *type_void(TypeTable *table) {
+	return table->void_type;
+}
+
 Type *type_int(TypeTable *table) {
 	return table->int_type;
 }
@@ -60,7 +79,18 @@ Type *type_float(TypeTable *table) {
 	return table->float_type;
 }
 
+Type *type_ptr(TypeTable *table) {
+	return table->ptr_type;
+}
+
 Type *type_array(TypeTable *table, Type *elem, int length) {
+	dq_foreach(table->types, i) {
+		Type *existing = dq_at(table->types, i);
+		if(existing->kind == TY_ARRAY && existing->elem == elem &&
+		   existing->length == length) {
+			return existing;
+		}
+	}
 	Type *type = new_type(table, TY_ARRAY);
 	type->elem = elem;
 	type->length = length;
@@ -74,11 +104,42 @@ Type *type_array(TypeTable *table, Type *elem, int length) {
 }
 
 Type *type_struct(TypeTable *table, StructInfo *info) {
+	if(info->type != NULL) {
+		return info->type;
+	}
 	Type *type = new_type(table, TY_STRUCT);
 	type->struc = info;
 	type->size = info->size;
 	type->align = info->align;
 	info->type = type;
+	return type;
+}
+
+Type *type_func(TypeTable *table, Type *ret, DEQUE_T(Type *) params) {
+	dq_foreach(table->types, i) {
+		Type *existing = dq_at(table->types, i);
+		if(existing->kind != TY_FUNC || existing->func.ret != ret ||
+		   dq_len(existing->func.params) != dq_len(params)) {
+			continue;
+		}
+		bool same = true;
+		for(size_t j = 0; j < dq_len(params); ++j) {
+			if(dq_at(existing->func.params, j) != dq_at(params, j)) {
+				same = false;
+				break;
+			}
+		}
+		if(same) {
+			return existing;
+		}
+	}
+	Type *type = new_type(table, TY_FUNC);
+	type->size = 0;
+	type->align = 1;
+	type->func.ret = ret;
+	dq_foreach(params, i) {
+		dq_push_back_handle(type->func.params, dq_at(params, i));
+	}
 	return type;
 }
 
@@ -130,13 +191,16 @@ bool types_compat(const Type *lhs, const Type *rhs, TypePolicy policy) {
 		return false;
 	}
 	switch(lhs->kind) {
+	case TY_VOID:
+	case TY_PTR:
+		return true;
 	case TY_ARRAY:
 		if(policy.strict_array_size && lhs->length != rhs->length) {
 			return false;
 		}
 		return types_compat(lhs->elem, rhs->elem, policy);
 	case TY_STRUCT:
-		if(!policy.structural_structs) {
+		if(policy.nominal_structs) {
 			return lhs->struc == rhs->struc;
 		}
 		if(lhs->struc == rhs->struc) {
@@ -150,6 +214,19 @@ bool types_compat(const Type *lhs, const Type *rhs, TypePolicy policy) {
 			StructField *left = &dq_at(lhs->struc->fields, i);
 			StructField *right = &dq_at(rhs->struc->fields, i);
 			if(!types_compat(left->type, right->type, policy)) {
+				return false;
+			}
+		}
+		return true;
+	case TY_FUNC:
+		if(!types_compat(lhs->func.ret, rhs->func.ret, policy) ||
+		   dq_len(lhs->func.params) != dq_len(rhs->func.params)) {
+			return false;
+		}
+		for(size_t i = 0; i < dq_len(lhs->func.params); ++i) {
+			if(!types_compat(dq_at(lhs->func.params, i),
+							 dq_at(rhs->func.params, i),
+							 policy)) {
 				return false;
 			}
 		}
@@ -170,6 +247,9 @@ bool types_layout_equal(const Type *lhs, const Type *rhs) {
 		return false;
 	}
 	switch(lhs->kind) {
+	case TY_VOID:
+	case TY_PTR:
+		return true;
 	case TY_ARRAY:
 		return lhs->length == rhs->length &&
 			   types_layout_equal(lhs->elem, rhs->elem);
@@ -187,6 +267,18 @@ bool types_layout_equal(const Type *lhs, const Type *rhs) {
 			}
 		}
 		return lhs->size == rhs->size;
+	case TY_FUNC:
+		if(!types_layout_equal(lhs->func.ret, rhs->func.ret) ||
+		   dq_len(lhs->func.params) != dq_len(rhs->func.params)) {
+			return false;
+		}
+		for(size_t i = 0; i < dq_len(lhs->func.params); ++i) {
+			if(!types_layout_equal(dq_at(lhs->func.params, i),
+								   dq_at(rhs->func.params, i))) {
+				return false;
+			}
+		}
+		return true;
 	default:
 		return true;
 	}
@@ -202,4 +294,9 @@ unsigned type_align(const Type *type) {
 
 bool type_is_numeric(const Type *type) {
 	return type != NULL && (type->kind == TY_INT || type->kind == TY_FLOAT);
+}
+
+bool type_is_aggregate(const Type *type) {
+	return type != NULL &&
+		   (type->kind == TY_ARRAY || type->kind == TY_STRUCT);
 }

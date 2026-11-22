@@ -6,4 +6,4 @@
 
 // Lower a semantically valid AST into non-SSA CIR. Returns NULL after printing
 // an internal-translation error if the program uses an unsupported construct.
-CirModule *cir_lower(const SemanticModule *semantic, Program *program);
+CirModule *cir_lower(SemanticModule *semantic, Program *program);

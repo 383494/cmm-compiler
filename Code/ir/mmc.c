@@ -1,4 +1,4 @@
-#include "emit.h"
+#include "mmc.h"
 
 #include "ir/types.h"
 
@@ -12,6 +12,67 @@ typedef struct Emit {
 	unsigned next_temp;
 	bool ok;
 } Emit;
+
+static Type *address_pointee(const CirValue *value) {
+	switch(value->kind) {
+	case CIR_VAL_ADDR:
+	case CIR_VAL_SLOT:
+	case CIR_VAL_GLOBAL:
+		return value->pointee;
+	case CIR_VAL_TEMP:
+	case CIR_VAL_CONST:
+		return NULL;
+	}
+	return NULL;
+}
+
+static bool value_has_scalar_float(const CirValue *value) {
+	if(value == NULL) {
+		return false;
+	}
+	if(value->type != NULL && value->type->kind == TY_FLOAT) {
+		return true;
+	}
+	Type *pointee = address_pointee(value);
+	return pointee != NULL && pointee->kind == TY_FLOAT;
+}
+
+static bool module_has_scalar_float(const CirModule *module) {
+	dq_foreach(module->values, i) {
+		if(value_has_scalar_float(dq_at(module->values, i))) {
+			return true;
+		}
+	}
+	dq_foreach(module->globals, i) {
+		CirGlobal *global = &dq_at(module->globals, i);
+		if(global->type != NULL && global->type->kind == TY_FLOAT) {
+			return true;
+		}
+	}
+	dq_foreach(module->functions, i) {
+		CirFunction *function = dq_at(module->functions, i);
+		if(function->ret != NULL && function->ret->kind == TY_FLOAT) {
+			return true;
+		}
+		if(function->sig == NULL) {
+			continue;
+		}
+		dq_foreach(function->sig->func.params, j) {
+			Type *param = dq_at(function->sig->func.params, j);
+			if(param->kind == TY_FLOAT) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static void emit_unsupported(Emit *emit, const char *message) {
+	if(emit->ok) {
+		fprintf(stderr, "MMC emitter: %s\n", message);
+	}
+	emit->ok = false;
+}
 
 static void *emit_alloc(Emit *emit, size_t size) {
 	void *block = malloc(size);
@@ -65,6 +126,7 @@ static const char *addr_text(Emit *emit, const CirValue *value) {
 	}
 	switch(value->kind) {
 	case CIR_VAL_SLOT:
+	case CIR_VAL_GLOBAL:
 		return emit_format(emit, "&%s", value->name);
 	case CIR_VAL_ADDR:
 	case CIR_VAL_TEMP:
@@ -81,7 +143,7 @@ static const char *load_text(Emit *emit, const CirValue *value) {
 		emit->ok = false;
 		return "#0";
 	}
-	if(value->kind == CIR_VAL_SLOT) {
+	if(value->kind == CIR_VAL_SLOT || value->kind == CIR_VAL_GLOBAL) {
 		return value->name;
 	}
 	if(value->kind == CIR_VAL_ADDR || value->kind == CIR_VAL_TEMP) {
@@ -95,7 +157,7 @@ static const char *store_text(Emit *emit, const CirValue *value) {
 		emit->ok = false;
 		return "#0";
 	}
-	if(value->kind == CIR_VAL_SLOT) {
+	if(value->kind == CIR_VAL_SLOT || value->kind == CIR_VAL_GLOBAL) {
 		return value->name;
 	}
 	if(value->kind == CIR_VAL_ADDR || value->kind == CIR_VAL_TEMP) {
@@ -106,8 +168,8 @@ static const char *store_text(Emit *emit, const CirValue *value) {
 }
 
 static const char *arg_text(Emit *emit, const CirValue *value) {
-	if(value != NULL && value->type != NULL &&
-	   (value->type->kind == TY_ARRAY || value->type->kind == TY_STRUCT)) {
+	Type *pointee = value != NULL ? address_pointee(value) : NULL;
+	if(pointee != NULL && type_is_aggregate(pointee)) {
 		return addr_text(emit, value);
 	}
 	return value != NULL ? value->name : "#0";
@@ -147,6 +209,11 @@ static const char *cmp_text(CirCmp cmp) {
 	}
 }
 
+static bool is_named_storage(const CirValue *value) {
+	return value != NULL &&
+		   (value->kind == CIR_VAL_SLOT || value->kind == CIR_VAL_GLOBAL);
+}
+
 static void emit_copy(Emit *emit, const CirInst *inst) {
 	unsigned size = type_size(inst->type);
 	if(size == 0 || size % 4 != 0) {
@@ -157,7 +224,7 @@ static void emit_copy(Emit *emit, const CirInst *inst) {
 	const char *dst = addr_text(emit, inst->a);
 	for(unsigned offset = 0; offset < size; offset += 4) {
 		const char *source;
-		if(offset == 0 && inst->b->kind == CIR_VAL_SLOT) {
+		if(offset == 0 && is_named_storage(inst->b)) {
 			source = inst->b->name;
 		} else if(offset == 0) {
 			source = load_text(emit, inst->b);
@@ -168,7 +235,7 @@ static void emit_copy(Emit *emit, const CirInst *inst) {
 		}
 		const char *value = new_temp(emit);
 		emit_line(emit, "%s := %s", value, source);
-		if(offset == 0 && inst->a->kind == CIR_VAL_SLOT) {
+		if(offset == 0 && is_named_storage(inst->a)) {
 			emit_line(emit, "%s := %s", inst->a->name, value);
 		} else if(offset == 0) {
 			emit_line(emit, "%s := %s", store_text(emit, inst->a), value);
@@ -215,20 +282,27 @@ static void emit_call(Emit *emit, const CirInst *inst) {
 		emit->ok = false;
 		return;
 	}
-	if(strcmp(inst->callee, "read") == 0) {
-		if(inst->result == NULL) {
-			emit->ok = false;
+	if(inst->is_builtin) {
+		if(strcmp(inst->callee, "read") == 0) {
+			if(inst->result == NULL || !dq_empty(inst->args)) {
+				emit->ok = false;
+				return;
+			}
+			emit_line(emit, "READ %s", inst->result->name);
 			return;
 		}
-		emit_line(emit, "READ %s", inst->result->name);
-		return;
-	}
-	if(strcmp(inst->callee, "write") == 0) {
-		if(dq_empty(inst->args)) {
-			emit->ok = false;
+		if(strcmp(inst->callee, "write") == 0) {
+			if(dq_len(inst->args) != 1) {
+				emit->ok = false;
+				return;
+			}
+			emit_line(emit, "WRITE %s", arg_text(emit, dq_front(inst->args)));
+			if(inst->result != NULL) {
+				emit_line(emit, "%s := #0", inst->result->name);
+			}
 			return;
 		}
-		emit_line(emit, "WRITE %s", arg_text(emit, dq_front(inst->args)));
+		emit_unsupported(emit, "unknown builtin");
 		return;
 	}
 	for(size_t i = dq_len(inst->args); i > 0; --i) {
@@ -248,7 +322,7 @@ static void emit_inst(Emit *emit, const CirInst *inst) {
 			emit->ok = false;
 			return;
 		}
-		if(inst->type->kind == TY_ARRAY || inst->type->kind == TY_STRUCT) {
+		if(type_is_aggregate(inst->type)) {
 			emit_line(emit, "DEC %s %u", inst->result->name, type_size(inst->type));
 		}
 		return;
@@ -304,11 +378,38 @@ static void emit_inst(Emit *emit, const CirInst *inst) {
 	}
 }
 
-static void emit_function(Emit *emit, const CirFunction *function) {
+static void emit_globals(Emit *emit, const CirModule *module) {
+	dq_foreach(module->globals, i) {
+		CirGlobal *global = &dq_at(module->globals, i);
+		if(type_is_aggregate(global->type)) {
+			if(global->initializer != NULL) {
+				emit_unsupported(
+					emit, "non-zero aggregate global initializer");
+				return;
+			}
+			emit_line(emit, "DEC %s %u", global->name, type_size(global->type));
+		} else if(global->initializer != NULL) {
+			if(global->initializer->kind != CIR_VAL_CONST) {
+				emit_unsupported(emit,
+								 "non-constant global initializer");
+				return;
+			}
+			emit_line(emit, "%s := %s", global->name, global->initializer->name);
+		} else {
+			emit_line(emit, "%s := #0", global->name);
+		}
+	}
+}
+
+static void emit_function(Emit *emit, const CirFunction *function,
+						  const CirModule *module) {
 	emit_line(emit, "FUNCTION %s :", function->name);
 	dq_foreach(function->params, i) {
 		CirValue *param = dq_at(function->params, i);
 		emit_line(emit, "PARAM %s", param->name);
+	}
+	if(strcmp(function->name, "main") == 0) {
+		emit_globals(emit, module);
 	}
 	dq_foreach(function->blocks, i) {
 		CirBlock *block = dq_at(function->blocks, i);
@@ -326,6 +427,10 @@ bool cir_emit_mmc(FILE *out, const CirModule *module) {
 		return false;
 	}
 	Emit emit = {.out = out, .ok = true};
+	if(module_has_scalar_float(module)) {
+		emit_unsupported(&emit, "scalar float types are not supported");
+		return false;
+	}
 	const CirFunction *main_function = NULL;
 	dq_foreach(module->functions, i) {
 		CirFunction *function = dq_at(module->functions, i);
@@ -334,13 +439,15 @@ bool cir_emit_mmc(FILE *out, const CirModule *module) {
 			break;
 		}
 	}
-	if(main_function != NULL) {
-		emit_function(&emit, main_function);
+	if(main_function == NULL) {
+		emit_unsupported(&emit, "missing main function");
+		return false;
 	}
+	emit_function(&emit, main_function, module);
 	dq_foreach(module->functions, i) {
 		CirFunction *function = dq_at(module->functions, i);
 		if(function != main_function) {
-			emit_function(&emit, function);
+			emit_function(&emit, function, module);
 		}
 	}
 	dq_foreach(emit.owned, i) {

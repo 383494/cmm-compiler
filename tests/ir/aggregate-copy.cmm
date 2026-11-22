@@ -1,0 +1,30 @@
+struct Small {
+  int s[2];
+};
+
+struct Large {
+  int l[5];
+};
+
+int main() {
+  struct Small small;
+  struct Large large;
+  small.s[0] = 11;
+  small.s[1] = 22;
+  large = small;
+  write(large.l[0]);
+  write(large.l[1]);
+  write(large.l[2]);
+  write(large.l[3]);
+  write(large.l[4]);
+  large.l[0] = 1;
+  large.l[1] = 2;
+  large.l[2] = 3;
+  large.l[3] = 4;
+  large.l[4] = 5;
+  small = large;
+  write(small.s[0]);
+  write(small.s[1]);
+  return 0;
+}
+// @requires[NOMINAL_STRUCTS=0 COMPARE_ARRAY_SIZE=0 STRUCT_VARS=1]

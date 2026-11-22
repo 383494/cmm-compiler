@@ -4,5 +4,5 @@ int main() {
   b[0][0] = 1;
   return f(b);
 }
-// @expect[COMPARE_ARRAY_SIZE=1] fail 9@5
-// @expect[COMPARE_ARRAY_SIZE=0] pass
+// @expect[ARRAY_PARAMS=1 HIGH_DIM_ARRAYS=1 COMPARE_ARRAY_SIZE=1] fail 9@5
+// @expect[ARRAY_PARAMS=1 HIGH_DIM_ARRAYS=1 COMPARE_ARRAY_SIZE=0] pass

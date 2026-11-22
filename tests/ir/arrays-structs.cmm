@@ -15,3 +15,4 @@ int main() {
   write(point.y);
   return 0;
 }
+// @requires[STRUCT_VARS=1]

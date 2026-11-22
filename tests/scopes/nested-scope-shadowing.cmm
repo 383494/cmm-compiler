@@ -28,5 +28,5 @@ int main() {
     pair.left = 0;
   return pair.left;
 }
-// @expect[NESTED_SCOPES=1] pass
-// @expect[NESTED_SCOPES=0] fail 3@18
+// @expect[NESTED_SCOPES=1 ARRAY_PARAMS=1 STRUCT_VARS=1] pass
+// @expect[NESTED_SCOPES=0 ARRAY_PARAMS=1 STRUCT_VARS=1] fail 3@18

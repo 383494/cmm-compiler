@@ -4,5 +4,5 @@ int main() {
   x = y;
   return 0;
 }
-// @expect[STRUCTURAL_STRUCTS=1] pass
-// @expect[STRUCTURAL_STRUCTS=0] fail 5@4
+// @expect[NOMINAL_STRUCTS=1 STRUCT_VARS=1] fail 5@4
+// @expect[NOMINAL_STRUCTS=0 STRUCT_VARS=1] pass

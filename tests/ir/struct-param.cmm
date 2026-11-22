@@ -14,3 +14,4 @@ int main() {
   write(first_of(pair));
   return 0;
 }
+// @requires[STRUCT_VAR_PARAMS=1 STRUCT_VARS=1]

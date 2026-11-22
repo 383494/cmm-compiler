@@ -16,7 +16,7 @@ extern int cmm_last_error_line;
 
 static const TypePolicy source_type_policy = {
 	.strict_array_size = CMM_ENABLE_COMPARE_ARRAY_SIZE != 0,
-	.structural_structs = CMM_ENABLE_STRUCTURAL_STRUCTS != 0,
+	.nominal_structs = CMM_ENABLE_NOMINAL_STRUCTS != 0,
 };
 
 typedef struct ExprValue {
@@ -137,6 +137,48 @@ static bool is_invalid_type(Type *type) {
 		return is_invalid_type(type->elem);
 	}
 	return false;
+}
+
+static int array_rank(const Type *type) {
+	int rank = 0;
+	while(type != NULL && type->kind == TY_ARRAY) {
+		++rank;
+		type = type->elem;
+	}
+	return rank;
+}
+
+static void check_var_type_features(Type *type, int lineno, const char *name) {
+	if(type == NULL) {
+		return;
+	}
+	if(!CMM_ENABLE_STRUCT_VARS && type->kind == TY_STRUCT) {
+		semantic_error(lineno, 20, "struct variable '%s' requires FEATURE_ENABLE_STRUCT_VARS=1", name);
+	}
+	if(!CMM_ENABLE_HIGH_DIM_ARRAYS && array_rank(type) > 1) {
+		semantic_error(lineno, 20, "variable '%s' requires FEATURE_ENABLE_HIGH_DIM_ARRAYS=1", name);
+	}
+}
+
+static void check_param_type_features(Type *type, int lineno, const char *name) {
+	if(type == NULL) {
+		return;
+	}
+	if(!CMM_ENABLE_ARRAY_PARAMS && type->kind == TY_ARRAY) {
+		semantic_error(lineno, 20, "array parameter '%s' requires FEATURE_ENABLE_ARRAY_PARAMS=1", name);
+	}
+	if(!CMM_ENABLE_STRUCT_VAR_PARAMS && type->kind == TY_STRUCT) {
+		semantic_error(lineno, 20, "struct parameter '%s' requires FEATURE_ENABLE_STRUCT_VAR_PARAMS=1", name);
+	}
+	if(!CMM_ENABLE_HIGH_DIM_ARRAYS && array_rank(type) > 1) {
+		semantic_error(lineno, 20, "parameter '%s' requires FEATURE_ENABLE_HIGH_DIM_ARRAYS=1", name);
+	}
+}
+
+static void check_field_type_features(Type *type, int lineno, const char *name) {
+	if(!CMM_ENABLE_HIGH_DIM_ARRAYS && array_rank(type) > 1) {
+		semantic_error(lineno, 20, "field '%s' requires FEATURE_ENABLE_HIGH_DIM_ARRAYS=1", name);
+	}
 }
 
 static VarInfo *find_var(Scope *scope, const char *name) {
@@ -364,6 +406,7 @@ static void sem_visit_VarInitDefs(ASTVisitor *base, VarInitDefs *this) {
 	dq_foreach(this->var_decs, i) {
 		UntypedVarDef *var = dq_at(this->var_decs, i);
 		Type *type = make_var_type(c, base_type, var->dims, 0);
+		check_var_type_features(type, var->super.lineno, var->name);
 		VarStorage storage = c->in_function ? VAR_LOCAL : VAR_GLOBAL;
 		VarInfo *info = define_var(c, ctx->scope, var->name, type, storage, var->super.lineno);
 		if(info != NULL) {
@@ -408,6 +451,7 @@ static void sem_visit_FunDec(ASTVisitor *base, FunDec *this) {
 		ParamDec *param = dq_at(this->params, i);
 		Type *base_type = resolve_spec(ctx, param->spec);
 		Type *type = make_var_type(c, base_type, param->var_dec->dims, 0);
+		check_param_type_features(type, param->var_dec->super.lineno, param->var_dec->name);
 		dq_push_back_handle(params, type);
 	}
 
@@ -528,6 +572,7 @@ static void sem_visit_StructDefSpecifier(ASTVisitor *base,
 				semantic_error(var->super.lineno, 15, "duplicate field '%s' in struct definition", var->name);
 				continue;
 			}
+			check_field_type_features(field_type, var->super.lineno, var->name);
 			StructField field = {.name = var->name, .type = field_type};
 			dq_push_back_handle(info->fields, field);
 		}
@@ -828,6 +873,7 @@ static void define_builtin(Checker *c, const char *name, int param_count) {
 	info->name = name;
 	info->ret = c->t_int;
 	info->defined = true;
+	info->is_builtin = true;
 	info->decl_line = 0;
 	for(int i = 0; i < param_count; ++i) {
 		dq_push_back_handle(info->param_types, c->t_int);
@@ -871,6 +917,20 @@ SemanticModule *semantic_analyze(Program *program) {
 #endif
 
 	return module;
+}
+
+TypeTable *semantic_take_types(SemanticModule *module) {
+	if(module == NULL) {
+		return NULL;
+	}
+	TypeTable *types = module->checker.types;
+	module->checker.types = NULL;
+	return types;
+}
+
+TypePolicy semantic_type_policy(const SemanticModule *module) {
+	(void)module;
+	return source_type_policy;
 }
 
 const ExprInfo *semantic_expr_info(const SemanticModule *module,

@@ -1,7 +1,14 @@
 #!/bin/sh
-# Compile each C-- fixture in this directory and execute the emitted MMC IR
-# with tests/irsim.py. Each fixture has a matching .out file containing the
-# exact expected stdout; an optional .in file supplies READ values.
+# Compile each C-- fixture in this directory and execute the emitted IR.
+# CMM_TEST_BACKEND selects mmc (default, via tests/irsim.py) or llvm (via
+# clang and tests/llvm/runtime.c). Each fixture has a matching .out file
+# containing the exact expected stdout; optional .in supplies READ values. A
+# trailing comment
+#
+#     // @requires[ARRAY_PARAMS=1 STRUCT_VARS=1]
+#
+# lists FEATURE_ENABLE_* settings that must match for the fixture to run.
+# Metadata comments are stripped before compiling.
 #
 # Usage: sh tests/ir/run.sh [path/to/parser]
 set -eu
@@ -9,21 +16,74 @@ set -eu
 suite_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$suite_dir/../.." && pwd)
 parser=${1:-"$root/Code/parser"}
+backend=${CMM_TEST_BACKEND:-mmc}
+clang=${CLANG:-clang}
 python=${PYTHON:-python3}
 sim="$root/tests/irsim.py"
+llvm_runtime="$root/tests/llvm/runtime.c"
+
+# Feature values come from the environment (set by Code/makefile) and fall
+# back to Code/features.mk when the script is invoked directly.
+features_file="$root/Code/features.mk"
+feature_defaults=$(awk -F'[[:space:]]*[?]?=[[:space:]]*' \
+    '$1 ~ /^FEATURE_/ { print $1, $2 }' "$features_file")
+while read -r name value; do
+    [ -n "$name" ] || continue
+    eval ": \"\${$name:=$value}\""
+done <<EOF
+$feature_defaults
+EOF
+
+feature_value() {
+    name=$1
+    case $name in
+    '' | *[!A-Z0-9_]*) return 1 ;;
+    esac
+    eval "value=\${FEATURE_ENABLE_$name:-}"
+    [ -n "$value" ] || return 1
+    printf '%s' "$value"
+}
+
+requirements() {
+    awk '
+        /^[[:space:]]*\/\/[[:space:]]*@requires/ {
+            line = $0
+            sub(/^[[:space:]]*\/\/[[:space:]]*@requires[[:space:]]*/, "", line)
+            sub(/^\[/, "", line)
+            sub(/\].*$/, "", line)
+            print line
+        }
+    ' "$1"
+}
+
+strip_metadata() {
+    awk '!/^[[:space:]]*\/\/[[:space:]]*@requires/' "$1" >"$2"
+}
 
 tmp_ir=$(mktemp)
 tmp_out=$(mktemp)
 tmp_err=$(mktemp)
-trap 'rm -f "$tmp_ir" "$tmp_out" "$tmp_err"' 0
+tmp_source=$(mktemp)
+tmp_exe=$(mktemp)
+tmp_runtime=$(mktemp)
+trap 'rm -f "$tmp_ir" "$tmp_out" "$tmp_err" "$tmp_source" "$tmp_exe" "$tmp_runtime"' 0
 trap 'exit 1' HUP INT TERM
 
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
     [ -s "$tmp_out" ] && { printf '%s\n' '--- compiler output ---' >&2; cat "$tmp_out" >&2; }
-    [ -s "$tmp_err" ] && { printf '%s\n' '--- simulator error ---' >&2; cat "$tmp_err" >&2; }
+    [ -s "$tmp_err" ] && { printf '%s\n' '--- execution error ---' >&2; cat "$tmp_err" >&2; }
     exit 1
 }
+
+if [ "$backend" = llvm ]; then
+    command -v "$clang" >/dev/null 2>&1 || {
+        printf 'SKIP: %s not found for LLVM tests\n' "$clang" >&2
+        exit 0
+    }
+    "$clang" -Wno-override-module -c "$llvm_runtime" -o "$tmp_runtime" ||
+        fail "cannot build LLVM test runtime"
+fi
 
 status=0
 for source in "$suite_dir"/*.cmm; do
@@ -34,23 +94,57 @@ for source in "$suite_dir"/*.cmm; do
     input="$suite_dir/$name.in"
     [ -f "$expected" ] || fail "$name: missing $name.out"
 
+    skip=0
+    for clause in $(requirements "$source"); do
+        case $clause in
+        *=*) ;;
+        *) fail "$name: malformed requirement '$clause'" ;;
+        esac
+        feature=${clause%%=*}
+        want=${clause#*=}
+        got=$(feature_value "$feature") ||
+            fail "$name: unknown feature '$feature'"
+        if [ "$got" != "$want" ]; then
+            skip=1
+            break
+        fi
+    done
+    if [ "$skip" -eq 1 ]; then
+        printf 'SKIP: %s (feature requirements not met)\n' "$name"
+        continue
+    fi
+
+    strip_metadata "$source" "$tmp_source"
     : >"$tmp_out"
     : >"$tmp_err"
     status=0
-    "$parser" "$source" "$tmp_ir" >"$tmp_out" 2>&1 || status=$?
+    "$parser" -b "$backend" "$tmp_source" "$tmp_ir" >"$tmp_out" 2>&1 || status=$?
     [ "$status" -eq 0 ] || fail "$name: compiler exited $status"
     grep -q '^Error type ' "$tmp_out" && fail "$name: compiler diagnostics"
     grep -q '^Cannot translate:' "$tmp_out" && fail "$name: lowering diagnostics"
     [ -s "$tmp_ir" ] || fail "$name: compiler produced no IR"
 
-    if [ -f "$input" ]; then
+    if [ "$backend" = llvm ]; then
+        status=0
+        "$clang" -Wno-override-module -x ir "$tmp_ir" -x none "$tmp_runtime" \
+            -o "$tmp_exe" >"$tmp_out" 2>"$tmp_err" || status=$?
+        [ "$status" -eq 0 ] || fail "$name: clang exited $status"
+        status=0
+        if [ -f "$input" ]; then
+            "$tmp_exe" <"$input" >"$tmp_out" 2>"$tmp_err" || status=$?
+        else
+            "$tmp_exe" >"$tmp_out" 2>"$tmp_err" || status=$?
+        fi
+        [ "$status" -eq 0 ] || fail "$name: LLVM executable exited $status"
+    elif [ -f "$input" ]; then
         status=0
         "$python" "$sim" --stdin "$input" "$tmp_ir" >"$tmp_out" 2>"$tmp_err" || status=$?
+        [ "$status" -eq 0 ] || fail "$name: simulator exited $status"
     else
         status=0
         "$python" "$sim" "$tmp_ir" >"$tmp_out" 2>"$tmp_err" || status=$?
+        [ "$status" -eq 0 ] || fail "$name: simulator exited $status"
     fi
-    [ "$status" -eq 0 ] || fail "$name: simulator exited $status"
 
     if ! diff -u "$expected" "$tmp_out" >/dev/null 2>&1; then
         printf 'FAIL: %s: output mismatch\n' "$name" >&2
