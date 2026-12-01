@@ -97,16 +97,6 @@ int main(int argc, char **argv) {
 		return EXIT_FAIL;
 	}
 
-	FILE *out = stdout;
-	if(output != NULL) {
-		out = fopen(output, "w");
-		if(out == NULL) {
-			perror(output);
-			semantic_module_free(semantic);
-			free_ast(ast);
-			return EXIT_FAIL;
-		}
-	}
 	CirModule *cir = cir_lower(semantic, (Program *)ast);
 	if(cir != NULL) {
 		cir->opt_level = opt_level;
@@ -114,10 +104,22 @@ int main(int argc, char **argv) {
 	if(cir != NULL && getenv("CMM_DUMP_CIR") != NULL) {
 		cir_dump(stderr, cir);
 	}
-	bool generated = cir != NULL && cir_verify(cir, stderr) &&
-					 cir_backend_emit(backend, out, cir);
-	if(out != stdout && fclose(out) != 0) {
-		generated = false;
+	bool generated = cir != NULL && cir_verify(cir, stderr);
+	if(generated) {
+		FILE *out = stdout;
+		if(output != NULL) {
+			out = fopen(output, "w");
+			if(out == NULL) {
+				perror(output);
+				generated = false;
+			}
+		}
+		if(generated) {
+			generated = cir_backend_emit(backend, out, cir);
+			if(out != stdout && fclose(out) != 0) {
+				generated = false;
+			}
+		}
 	}
 	cir_module_free(cir);
 	semantic_module_free(semantic);

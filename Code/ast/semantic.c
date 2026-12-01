@@ -419,7 +419,7 @@ static void sem_visit_VarInitDefs(ASTVisitor *base, VarInitDefs *this) {
 		if(is_invalid_type(type) || is_invalid_type(init)) {
 			continue;
 		}
-		if(type->kind == TY_ARRAY || !types_compat(type, init, source_type_policy)) {
+		if(!types_compat(type, init, source_type_policy)) {
 			semantic_error(var->super.lineno, 5, "type mismatch in initialization of '%s'", var->name);
 		}
 	}
@@ -654,7 +654,7 @@ static ExprValue check_exp_ASSIGN(Exp *this, SemanticContext *ctx) {
 	if(is_invalid_type(lhs.type) || is_invalid_type(rhs.type)) {
 		return error_value();
 	}
-	if(lhs.type->kind == TY_ARRAY || !types_compat(lhs.type, rhs.type, source_type_policy)) {
+	if(!types_compat(lhs.type, rhs.type, source_type_policy)) {
 		semantic_error(this->super.lineno, 5, "type mismatch in assignment");
 		return error_value();
 	}
