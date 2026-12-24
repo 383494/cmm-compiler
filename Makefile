@@ -3,7 +3,7 @@ TYPST	?= typst
 ZIP		?= zip
 GIT		?= git
 
-.PHONY: all test llvm-test zip
+.PHONY: all test llvm-test mips-test zip
 
 all:
 	$(MAKE) -C Code
@@ -13,6 +13,9 @@ test:
 
 llvm-test:
 	$(MAKE) -C Code llvm-test
+
+mips-test:
+	$(MAKE) -C Code mips-test
 
 zip:
 	$(TYPST) compile docs/report.typ report.pdf

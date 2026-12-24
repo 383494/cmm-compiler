@@ -18,7 +18,7 @@ int yyparse(BaseAST **);
 
 static void usage(FILE *out, const char *program) {
 	fprintf(out,
-			"Usage: %s [-O0|-O1|-O2] [-b|--backend mmc|llvm] "
+			"Usage: %s [-O0|-O1|-O2] [-b|--backend mmc|llvm|mips] "
 			"/path/to/source [/path/to/output]\n",
 			program);
 }
@@ -26,7 +26,7 @@ static void usage(FILE *out, const char *program) {
 int main(int argc, char **argv) {
 	const char *input = NULL;
 	const char *output = NULL;
-	const char *backend_name = "mmc";
+	const char *backend_name = "mips";
 	unsigned opt_level = 0;
 
 	for(int i = 1; i < argc; ++i) {
@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
 		return EXIT_FAIL;
 	}
 
-	CirBackend backend = CIR_BACKEND_MMC;
+	CirBackend backend = CIR_BACKEND_MIPS;
 	if(!cir_backend_parse(backend_name, &backend)) {
 		fprintf(stderr, "Unknown backend: %s\n", backend_name);
 		usage(stderr, argv[0]);

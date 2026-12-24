@@ -1,9 +1,9 @@
 #!/bin/sh
 # Compile each C-- fixture in this directory and execute the emitted IR.
-# CMM_TEST_BACKEND selects mmc (default, via tests/irsim.py) or llvm (via
-# clang and tests/llvm/runtime.c). Each fixture has a matching .out file
-# containing the exact expected stdout; optional .in supplies READ values. A
-# trailing comment
+# CMM_TEST_BACKEND selects mips (default, via spim), mmc (via
+# tests/irsim.py), or llvm (via clang and tests/llvm/runtime.c). Each
+# fixture has a matching .out file containing the exact expected stdout;
+# optional .in supplies READ values. A trailing comment
 #
 #     // @requires[ARRAY_PARAMS=1 STRUCT_VARS=1]
 #
@@ -16,10 +16,12 @@ set -eu
 suite_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$suite_dir/../.." && pwd)
 parser=${1:-"$root/Code/parser"}
-backend=${CMM_TEST_BACKEND:-mmc}
+backend=${CMM_TEST_BACKEND:-mips}
 clang=${CLANG:-clang}
+spim=${SPIM:-spim}
 python=${PYTHON:-python3}
 sim="$root/tests/irsim.py"
+tmp_spim=$(mktemp)
 llvm_runtime="$root/tests/llvm/runtime.c"
 
 # Feature values come from the environment (set by Code/makefile) and fall
@@ -66,7 +68,7 @@ tmp_err=$(mktemp)
 tmp_source=$(mktemp)
 tmp_exe=$(mktemp)
 tmp_runtime=$(mktemp)
-trap 'rm -f "$tmp_ir" "$tmp_out" "$tmp_err" "$tmp_source" "$tmp_exe" "$tmp_runtime"' 0
+trap 'rm -f "$tmp_ir" "$tmp_out" "$tmp_err" "$tmp_source" "$tmp_exe" "$tmp_runtime" "$tmp_spim"' 0
 trap 'exit 1' HUP INT TERM
 
 fail() {
@@ -83,6 +85,12 @@ if [ "$backend" = llvm ]; then
     }
     "$clang" -Wno-override-module -c "$llvm_runtime" -o "$tmp_runtime" ||
         fail "cannot build LLVM test runtime"
+fi
+if [ "$backend" = mips ]; then
+    command -v "$spim" >/dev/null 2>&1 || {
+        printf 'SKIP: %s not found for MIPS tests\n' "$spim" >&2
+        exit 0
+    }
 fi
 
 status=0
@@ -136,6 +144,15 @@ for source in "$suite_dir"/*.cmm; do
             "$tmp_exe" >"$tmp_out" 2>"$tmp_err" || status=$?
         fi
         [ "$status" -eq 0 ] || fail "$name: LLVM executable exited $status"
+    elif [ "$backend" = mips ]; then
+        status=0
+        if [ -f "$input" ]; then
+            "$spim" -quiet -file "$tmp_ir" <"$input" >"$tmp_spim" 2>"$tmp_err" || status=$?
+        else
+            "$spim" -quiet -file "$tmp_ir" </dev/null >"$tmp_spim" 2>"$tmp_err" || status=$?
+        fi
+        [ "$status" -eq 0 ] || fail "$name: spim exited $status"
+        awk 'NR == 1 && /^Loaded: / { next } { print }' "$tmp_spim" >"$tmp_out"
     elif [ -f "$input" ]; then
         status=0
         "$python" "$sim" --stdin "$input" "$tmp_ir" >"$tmp_out" 2>"$tmp_err" || status=$?

@@ -1,0 +1,28 @@
+int add(int left, int right) {
+  return left + right;
+}
+
+int sub(int left, int right) {
+  return left - right;
+}
+
+int mul(int left, int right) {
+  return left * right;
+}
+
+int sum6(int a, int b, int c, int d, int e, int f) {
+  return a + b + c + d + e + f;
+}
+
+int combine(int a, int b, int c, int d, int e, int f) {
+  return add(sum6(a, b, c, d, e, f), mul(sub(f, e), 2));
+}
+
+int main() {
+  write(add(10, 3));
+  write(sub(10, 3));
+  write(mul(10, 3));
+  write(sum6(1, 2, 3, 4, 5, 6));
+  write(combine(1, 2, 3, 4, 5, 6));
+  return 0;
+}

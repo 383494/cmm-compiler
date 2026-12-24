@@ -8,6 +8,7 @@
 typedef enum {
 	CIR_BACKEND_MMC,
 	CIR_BACKEND_LLVM,
+	CIR_BACKEND_MIPS,
 } CirBackend;
 
 bool cir_backend_parse(const char *name, CirBackend *backend);
