@@ -8,6 +8,7 @@
 
 typedef struct Emit {
 	FILE *out;
+	const CirModule *module;
 	DEQUE_T(char *) owned;
 	unsigned next_temp;
 	bool ok;
@@ -283,6 +284,45 @@ static void emit_gep(Emit *emit, const CirInst *inst) {
 	emit_line(emit, "%s := %s + %s", inst->result->name, base, scaled);
 }
 
+static const CirFunction *find_function(const CirModule *module,
+										const char *name) {
+	dq_foreach(module->functions, i) {
+		CirFunction *function = dq_at(module->functions, i);
+		if(strcmp(function->name, name) == 0) {
+			return function;
+		}
+	}
+	return NULL;
+}
+
+static bool argument_is_address(const Emit *emit, const CirInst *inst,
+								size_t index, const CirValue *value) {
+	const CirFunction *callee =
+		emit->module != NULL && inst->callee != NULL
+			? find_function(emit->module, inst->callee)
+			: NULL;
+	if(callee != NULL && callee->sig != NULL &&
+	   index < dq_len(callee->sig->func.params)) {
+		return type_is_aggregate(
+			dq_at(callee->sig->func.params, index));
+	}
+	Type *pointee = value != NULL ? address_pointee(value) : NULL;
+	return pointee != NULL && type_is_aggregate(pointee);
+}
+
+static const char *call_arg_text(Emit *emit, const CirInst *inst,
+								 size_t index) {
+	if(index >= dq_len(inst->args)) {
+		emit->ok = false;
+		return "#0";
+	}
+	CirValue *value = dq_at(inst->args, index);
+	if(argument_is_address(emit, inst, index, value)) {
+		return addr_text(emit, value);
+	}
+	return value != NULL ? value->name : "#0";
+}
+
 static void emit_call(Emit *emit, const CirInst *inst) {
 	if(inst->callee == NULL) {
 		emit->ok = false;
@@ -312,7 +352,7 @@ static void emit_call(Emit *emit, const CirInst *inst) {
 		return;
 	}
 	for(size_t i = dq_len(inst->args); i > 0; --i) {
-		emit_line(emit, "ARG %s", arg_text(emit, dq_at(inst->args, i - 1)));
+		emit_line(emit, "ARG %s", call_arg_text(emit, inst, i - 1));
 	}
 	if(inst->result == NULL) {
 		emit->ok = false;
@@ -435,7 +475,7 @@ bool cir_emit_mmc(FILE *out, const CirModule *module) {
 	if(out == NULL || module == NULL) {
 		return false;
 	}
-	Emit emit = {.out = out, .ok = true};
+	Emit emit = {.out = out, .module = module, .ok = true};
 	if(module_has_scalar_float(module)) {
 		emit_unsupported(&emit, "scalar float types are not supported");
 		return false;

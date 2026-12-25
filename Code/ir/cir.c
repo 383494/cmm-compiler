@@ -937,9 +937,8 @@ static bool verify_function(const CirModule *module,
 						VFAIL("IR verifier: malformed call argument\n");
 					}
 					if(type_is_aggregate(expected)) {
-						if(arg->type->kind != TY_PTR ||
-						   !type_is_aggregate(arg->pointee) ||
-						   !types_compat(arg->pointee, expected, module->policy)) {
+						if(arg->type == NULL ||
+						   arg->type->kind != TY_PTR) {
 							VFAIL("IR verifier: aggregate argument mismatch\n");
 						}
 					} else if(arg->type != expected) {

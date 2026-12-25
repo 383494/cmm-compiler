@@ -1218,6 +1218,71 @@ static bool block_terminated(const CirBlock *block) {
 	return op == CIR_BR || op == CIR_CONDBR || op == CIR_RET;
 }
 
+static bool prune_unreachable_blocks(CirModule *module,
+									 CirFunction *function,
+									 const CirBlock *required) {
+	bool *reachable = calloc((size_t)module->next_block + 1, sizeof *reachable);
+	if(reachable == NULL) {
+		abort();
+	}
+	DEQUE_T(CirBlock *) work = NULL;
+	if(function->entry != NULL) {
+		reachable[function->entry->id] = true;
+		dq_push_back_handle(work, function->entry);
+	}
+	while(!dq_empty(work)) {
+		CirBlock *block = dq_pop_back(work);
+		if(dq_empty(block->insts)) {
+			continue;
+		}
+		CirInst *term = dq_back(block->insts);
+		CirBlock *successors[2] = {NULL, NULL};
+		if(term->op == CIR_BR) {
+			successors[0] = term->true_block;
+		} else if(term->op == CIR_CONDBR) {
+			successors[0] = term->true_block;
+			successors[1] = term->false_block;
+		}
+		for(size_t i = 0; i < 2; ++i) {
+			CirBlock *successor = successors[i];
+			if(successor == NULL || successor->id > module->next_block ||
+			   reachable[successor->id]) {
+				continue;
+			}
+			reachable[successor->id] = true;
+			dq_push_back_handle(work, successor);
+		}
+	}
+	bool required_reachable =
+		required != NULL && required->id <= module->next_block &&
+		reachable[required->id];
+	if(!required_reachable) {
+		DEQUE_T(CirBlock *) kept = NULL;
+		dq_foreach(function->blocks, i) {
+			CirBlock *block = dq_at(function->blocks, i);
+			if(reachable[block->id]) {
+				dq_push_back_handle(kept, block);
+				continue;
+			}
+			dq_foreach(block->insts, j) {
+				CirInst *inst = dq_at(block->insts, j);
+				if(inst->op == CIR_CALL) {
+					dq_free_handle(inst->args);
+				} else if(inst->op == CIR_PHI) {
+					dq_free_handle(inst->phi.values);
+					dq_free_handle(inst->phi.blocks);
+				}
+			}
+			dq_free_handle(block->insts);
+		}
+		dq_free_handle(function->blocks);
+		function->blocks = kept;
+	}
+	dq_free_handle(work);
+	free(reachable);
+	return required_reachable;
+}
+
 static CirBlock *make_entry_block(Trans *t, FuncInfo *fi) {
 	for(;;) {
 		const char *name = cir_format(t->module, ".entry%u", ++t->next_block);
@@ -1708,13 +1773,12 @@ static void translate_call(Trans *t, FuncInfo *fi, CirBlock *cur,
 			if(expr == NULL) {
 				return;
 			}
-			if(expr->index != NULL || expr->offset != 0 ||
-			   expr->base->pointee == NULL ||
-			   expr->base->pointee->kind != TY_ARRAY) {
-				fail(t, inst->line, "aggregate argument must be an aggregate address");
+			CirValue *address =
+				materialize_addr(t, cur, expr, inst->line);
+			if(address == NULL) {
 				return;
 			}
-			dq_push_back_handle(call->args, expr->base);
+			dq_push_back_handle(call->args, address);
 		} else {
 			CirValue *value = emit_scalar(t, fi, cur, arg, inst->line);
 			if(value == NULL) {
@@ -1939,7 +2003,7 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 			break;
 		}
 	}
-	if(!block_terminated(cur)) {
+	if(!block_terminated(cur) && prune_unreachable_blocks(t->module, fn, cur)) {
 		fail(t, fi->raw->line, "function '%s' falls off the end", fi->raw->name);
 		return false;
 	}

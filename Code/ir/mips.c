@@ -8,6 +8,7 @@
 
 typedef struct Mips {
 	FILE *out;
+	const CirModule *module;
 	DEQUE_T(char *) owned;
 	unsigned next_label;
 	bool ok;
@@ -274,14 +275,36 @@ static void emit_load_address(Mips *mips, const Frame *frame,
 	mips_unsupported(mips, "unsupported address operand");
 }
 
-static bool is_aggregate_address(const CirValue *value) {
+static const CirFunction *find_function(const CirModule *module,
+										const char *name) {
+	dq_foreach(module->functions, i) {
+		CirFunction *function = dq_at(module->functions, i);
+		if(strcmp(function->name, name) == 0) {
+			return function;
+		}
+	}
+	return NULL;
+}
+
+static bool argument_is_address(const Mips *mips, const CirInst *inst,
+								size_t index, const CirValue *value) {
+	const CirFunction *callee =
+		mips->module != NULL && inst->callee != NULL
+			? find_function(mips->module, inst->callee)
+			: NULL;
+	if(callee != NULL && callee->sig != NULL &&
+	   index < dq_len(callee->sig->func.params)) {
+		return type_is_aggregate(
+			dq_at(callee->sig->func.params, index));
+	}
 	Type *pointee = value != NULL ? address_pointee(value) : NULL;
 	return pointee != NULL && type_is_aggregate(pointee);
 }
 
 static void emit_load_arg(Mips *mips, const Frame *frame,
-						  const CirValue *value, const char *dst) {
-	if(is_aggregate_address(value)) {
+						  const CirValue *value, const char *dst,
+						  bool as_address) {
+	if(as_address) {
 		emit_load_address(mips, frame, value, dst);
 	} else {
 		emit_load_scalar(mips, frame, value, dst);
@@ -477,10 +500,11 @@ static void emit_call(Mips *mips, const Frame *frame, const CirInst *inst) {
 	size_t count = dq_len(inst->args);
 	for(size_t i = 0; i < count; ++i) {
 		CirValue *argument = dq_at(inst->args, i);
+		bool as_address = argument_is_address(mips, inst, i, argument);
 		if(i < MIPS_ARG_REGS) {
-			emit_load_arg(mips, frame, argument, arg_regs[i]);
+			emit_load_arg(mips, frame, argument, arg_regs[i], as_address);
 		} else {
-			emit_load_arg(mips, frame, argument, "$t0");
+			emit_load_arg(mips, frame, argument, "$t0", as_address);
 			unsigned offset = (unsigned)(i - MIPS_ARG_REGS) * MIPS_WORD_BYTES;
 			if(offset <= MIPS_IMM16_MAX) {
 				mips_line(mips, "  sw $t0, %u($sp)", offset);
@@ -716,7 +740,7 @@ bool cir_emit_mips(FILE *out, const CirModule *module) {
 	if(out == NULL || module == NULL) {
 		return false;
 	}
-	Mips mips = {.out = out, .ok = true};
+	Mips mips = {.out = out, .module = module, .ok = true};
 	if(module_has_scalar_float(module)) {
 		mips_unsupported(&mips, "scalar float types are not supported");
 		return false;
