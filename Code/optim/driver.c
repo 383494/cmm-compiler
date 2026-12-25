@@ -25,6 +25,9 @@ void cir_optimize(CirModule *module) {
 			if(cir_pass_algebraic(module, function)) {
 				changed = true;
 			}
+			if(cir_pass_localmem(module, function)) {
+				changed = true;
+			}
 			if(cir_pass_simplifycfg(function)) {
 				changed = true;
 			}
