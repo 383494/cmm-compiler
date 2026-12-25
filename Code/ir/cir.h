@@ -128,7 +128,7 @@ struct CirModule {
 	unsigned next_value;
 	unsigned next_block;
 	unsigned next_function;
-	unsigned opt_level;   // selected for future passes; no pass runs yet
+	unsigned opt_level;
 };
 
 CirModule *cir_module_new(TypeTable *types);

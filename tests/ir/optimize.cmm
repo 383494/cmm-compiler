@@ -1,0 +1,36 @@
+int main() {
+  int x;
+  int y;
+  x = 6;
+  y = 2;
+  write(2 + 3 * 4);
+  write(10 - 0);
+  write(x - x);
+  write(x * 0);
+  write(x * 1);
+  write(1 * x);
+  write(x + 0);
+  write(0 + x);
+  write(x - 0);
+  write(x / 1);
+  write(9 / 3);
+  if (0) {
+    write(91);
+  } else {
+    write(1);
+  }
+  if (1) write(2); else write(92);
+  if (2 < 3) write(3); else write(93);
+  if (3 <= 3) write(4); else write(94);
+  if (4 > 3) write(5); else write(95);
+  if (3 >= 3) write(6); else write(96);
+  if (3 == 3) write(7); else write(97);
+  if (3 != 4) write(8); else write(98);
+  if (3 == 4) write(99); else write(9);
+  while (x > 3) {
+    x = x - 1;
+  }
+  write(x);
+  write(y);
+  return 0;
+}

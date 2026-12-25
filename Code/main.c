@@ -1,8 +1,8 @@
 #include "ast/ast_defs.h"
 #include "ast/semantic.h"
 #include "ir/backend.h"
-#include "ir/cir.h"
 #include "ir/lower.h"
+#include "optim/opt.h"
 #include "utils/macros.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -101,10 +101,14 @@ int main(int argc, char **argv) {
 	if(cir != NULL) {
 		cir->opt_level = opt_level;
 	}
+	bool generated = cir != NULL && cir_verify(cir, stderr);
+	if(generated && opt_level > 0) {
+		cir_optimize(cir);
+		generated = cir_verify(cir, stderr);
+	}
 	if(cir != NULL && getenv("CMM_DUMP_CIR") != NULL) {
 		cir_dump(stderr, cir);
 	}
-	bool generated = cir != NULL && cir_verify(cir, stderr);
 	if(generated) {
 		FILE *out = stdout;
 		if(output != NULL) {
