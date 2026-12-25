@@ -1,0 +1,20 @@
+int f(int x, int y) {
+  int a;
+  int b;
+  a = x + y;
+  b = y + x;
+  write(a);
+  write(b);
+  if (x > 0) {
+    write(x + y);
+  } else {
+    write(y + x);
+  }
+  return a + b;
+}
+
+int main() {
+  write(f(2, 3));
+  write(f(0, 5));
+  return 0;
+}

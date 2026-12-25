@@ -74,7 +74,7 @@ bool cir_pass_constfold(CirModule *module, CirFunction *function) {
 				if(cir_edit_replace_uses(function, inst->result, constant)) {
 					changed = true;
 				}
-			} else if(inst->op == CIR_CONDBR && !module->ssa) {
+			} else if(inst->op == CIR_CONDBR) {
 				int32_t lhs = 0;
 				int32_t rhs = 0;
 				if(!cir_value_const_int(inst->a, &lhs) ||
@@ -84,6 +84,16 @@ bool cir_pass_constfold(CirModule *module, CirFunction *function) {
 				CirBlock *target = eval_int_cmp(inst->cmp, lhs, rhs)
 									   ? inst->true_block
 									   : inst->false_block;
+				if(module->ssa) {
+					if(target != inst->true_block) {
+						cir_edit_phi_remove_incoming(
+							inst->true_block, block);
+					}
+					if(target != inst->false_block) {
+						cir_edit_phi_remove_incoming(
+							inst->false_block, block);
+					}
+				}
 				cir_edit_make_branch(block, target);
 				changed = true;
 			}

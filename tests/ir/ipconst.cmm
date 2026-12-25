@@ -1,0 +1,36 @@
+int addFive(int x) {
+  int y;
+  y = x + 5;
+  return y;
+}
+
+int pick(int x) {
+  if (x == 1) {
+    return 10;
+  } else {
+    return 20;
+  }
+}
+
+int side(int x) {
+  write(99);
+  return 10;
+}
+
+int other(int x) {
+  if (x == 1) {
+    return 10;
+  } else {
+    return 20;
+  }
+}
+
+int main() {
+  write(addFive(5));
+  write(addFive(5));
+  write(pick(1));
+  write(side(0));
+  write(other(1));
+  write(other(2));
+  return 0;
+}

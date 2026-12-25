@@ -71,3 +71,41 @@ void cir_edit_erase_inst(CirBlock *block, size_t index) {
 	}
 	(void)dq_pop_back(block->insts);
 }
+
+bool cir_edit_phi_remove_incoming(CirBlock *block, CirBlock *pred) {
+	if(block == NULL || pred == NULL) {
+		return false;
+	}
+	bool changed = false;
+	dq_foreach(block->insts, i) {
+		CirInst *inst = dq_at(block->insts, i);
+		if(inst->op != CIR_PHI) {
+			continue;
+		}
+		size_t count = dq_len(inst->phi.values);
+		if(dq_len(inst->phi.blocks) < count) {
+			count = dq_len(inst->phi.blocks);
+		}
+		size_t kept = 0;
+		for(size_t j = 0; j < count; ++j) {
+			if(dq_at(inst->phi.blocks, j) == pred) {
+				changed = true;
+				continue;
+			}
+			if(kept != j) {
+				dq_at(inst->phi.blocks, kept) =
+					dq_at(inst->phi.blocks, j);
+				dq_at(inst->phi.values, kept) =
+					dq_at(inst->phi.values, j);
+			}
+			++kept;
+		}
+		while(dq_len(inst->phi.values) > kept) {
+			(void)dq_pop_back(inst->phi.values);
+		}
+		while(dq_len(inst->phi.blocks) > kept) {
+			(void)dq_pop_back(inst->phi.blocks);
+		}
+	}
+	return changed;
+}
