@@ -471,6 +471,52 @@ static void emit_function(Emit *emit, const CirFunction *function,
 	}
 }
 
+static bool emit_visit(Emit *emit, const CirFunction *function,
+					   unsigned char *state,
+					   DEQUE_T(const CirFunction *) *ordered) {
+	if(function == NULL || function->id > emit->module->next_function) {
+		emit->ok = false;
+		return false;
+	}
+	if(state[function->id] == 2) {
+		return true;
+	}
+	if(state[function->id] == 1) {
+		emit_unsupported(emit,
+						 "mutually recursive functions are unsupported");
+		return false;
+	}
+	state[function->id] = 1;
+	dq_foreach(function->blocks, bi) {
+		CirBlock *block = dq_at(function->blocks, bi);
+		dq_foreach(block->insts, ii) {
+			CirInst *inst = dq_at(block->insts, ii);
+			if(inst->op != CIR_CALL || inst->is_builtin) {
+				continue;
+			}
+			if(inst->callee == NULL) {
+				emit->ok = false;
+				return false;
+			}
+			if(strcmp(inst->callee, function->name) == 0) {
+				continue;
+			}
+			const CirFunction *callee =
+				find_function(emit->module, inst->callee);
+			if(callee == NULL) {
+				emit_unsupported(emit, "call to undefined function");
+				return false;
+			}
+			if(!emit_visit(emit, callee, state, ordered)) {
+				return false;
+			}
+		}
+	}
+	state[function->id] = 2;
+	dq_push_back_handle(*ordered, function);
+	return true;
+}
+
 bool cir_emit_mmc(FILE *out, const CirModule *module) {
 	if(out == NULL || module == NULL) {
 		return false;
@@ -480,25 +526,31 @@ bool cir_emit_mmc(FILE *out, const CirModule *module) {
 		emit_unsupported(&emit, "scalar float types are not supported");
 		return false;
 	}
-	const CirFunction *main_function = NULL;
-	dq_foreach(module->functions, i) {
-		CirFunction *function = dq_at(module->functions, i);
-		if(strcmp(function->name, "main") == 0) {
-			main_function = function;
-			break;
-		}
-	}
+	const CirFunction *main_function = find_function(module, "main");
 	if(main_function == NULL) {
 		emit_unsupported(&emit, "missing main function");
 		return false;
 	}
-	emit_function(&emit, main_function, module);
+	unsigned char *state =
+		calloc((size_t)module->next_function + 1, sizeof *state);
+	if(state == NULL) {
+		abort();
+	}
+	DEQUE_T(const CirFunction *) ordered = NULL;
+	bool ordered_ok = true;
 	dq_foreach(module->functions, i) {
-		CirFunction *function = dq_at(module->functions, i);
-		if(function != main_function) {
-			emit_function(&emit, function, module);
+		if(!emit_visit(&emit, dq_at(module->functions, i), state, &ordered)) {
+			ordered_ok = false;
+			break;
 		}
 	}
+	if(ordered_ok) {
+		dq_foreach(ordered, i) {
+			emit_function(&emit, dq_at(ordered, i), module);
+		}
+	}
+	free(state);
+	dq_free_handle(ordered);
 	dq_foreach(emit.owned, i) {
 		free(dq_at(emit.owned, i));
 	}

@@ -535,6 +535,10 @@ static bool resolve_call_args(Trans *t) {
 				dq_free_handle(pending);
 				return fail(t, inst->line, "undefined function '%s'", inst->callee);
 			}
+			if(callee->index > fi->index) {
+				dq_free_handle(pending);
+				return fail(t, inst->line, "function '%s' is called before its definition", inst->callee);
+			}
 			size_t wanted = dq_len(callee->raw->params);
 			if(dq_len(pending) < wanted) {
 				dq_free_handle(pending);

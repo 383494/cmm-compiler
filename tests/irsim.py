@@ -83,13 +83,17 @@ class Program:
         if function is None:
             raise IRError("variable %r outside a function" % name)
         owner = self.symbol_owner.get(name)
-        if owner is None:
+        if owner is None or owner == function:
             self.symbol_owner[name] = function
-            self.function_symbols.setdefault(function, {})[name] = size
-            return
-        if owner == function:
-            symbols = self.function_symbols[function]
+            symbols = self.function_symbols.setdefault(function, {})
             symbols[name] = max(symbols.get(name, 1), size)
+            return
+        if function == "main":
+            old_symbols = self.function_symbols.get(owner)
+            old_size = old_symbols.pop(name, 0) if old_symbols is not None else 0
+            self.symbol_owner[name] = "main"
+            symbols = self.function_symbols.setdefault("main", {})
+            symbols[name] = max(symbols.get(name, 1), size, old_size)
 
     def add_label(self, name, index, line):
         if name in self.labels:
