@@ -41,3 +41,26 @@ CirValue *cir_value_int_constant(CirModule *module, Type *type,
 	constant->bits = bits;
 	return constant;
 }
+
+CirValue *cir_value_zero_constant(CirModule *module, Type *type) {
+	if(module == NULL || type == NULL) {
+		return NULL;
+	}
+	if(type->kind == TY_INT) {
+		return cir_value_int_constant(module, type, 0);
+	}
+	if(type->kind == TY_FLOAT) {
+		dq_foreach(module->values, i) {
+			CirValue *candidate = dq_at(module->values, i);
+			if(candidate->kind == CIR_VAL_CONST &&
+			   candidate->type == type && candidate->bits == 0) {
+				return candidate;
+			}
+		}
+		CirValue *constant = cir_value_new(
+			module, CIR_VAL_CONST, cir_format(module, "#f%08x", 0u), type, NULL);
+		constant->bits = 0;
+		return constant;
+	}
+	return NULL;
+}

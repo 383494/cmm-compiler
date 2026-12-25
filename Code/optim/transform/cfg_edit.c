@@ -27,13 +27,9 @@ void cir_edit_erase_block(CirFunction *function, size_t index) {
 	}
 	(void)dq_pop_back(function->blocks);
 }
-
 void cir_edit_release_block_insts(CirBlock *block) {
 	dq_foreach(block->insts, i) {
-		CirInst *inst = dq_at(block->insts, i);
-		if(inst->op == CIR_CALL) {
-			dq_free_handle(inst->args);
-		}
+		cir_edit_free_inst_aux(dq_at(block->insts, i));
 	}
 	dq_free_handle(block->insts);
 }

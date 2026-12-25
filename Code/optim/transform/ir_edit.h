@@ -7,4 +7,6 @@
 
 bool cir_edit_replace_uses(CirFunction *function, CirValue *from,
 						   CirValue *to);
+void cir_edit_insert_inst(CirBlock *block, size_t index, CirInst *inst);
+void cir_edit_free_inst_aux(CirInst *inst);
 void cir_edit_erase_inst(CirBlock *block, size_t index);

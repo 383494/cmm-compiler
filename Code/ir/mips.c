@@ -58,6 +58,7 @@ static Type *address_pointee(const CirValue *value) {
 	case CIR_VAL_GLOBAL:
 		return value->pointee;
 	case CIR_VAL_TEMP:
+	case CIR_VAL_PARAM:
 	case CIR_VAL_CONST:
 		return NULL;
 	}
@@ -235,6 +236,7 @@ static void emit_load_scalar(Mips *mips, const Frame *frame,
 		mips_line(mips, "  li %s, %d", dst, (int)value->bits);
 		return;
 	case CIR_VAL_TEMP:
+	case CIR_VAL_PARAM:
 	case CIR_VAL_SLOT:
 		emit_load_word(mips, dst, slot_offset(mips, frame, value));
 		return;
@@ -247,7 +249,6 @@ static void emit_load_scalar(Mips *mips, const Frame *frame,
 	}
 	mips_unsupported(mips, "unsupported scalar operand");
 }
-
 static void emit_load_address(Mips *mips, const Frame *frame,
 							  const CirValue *value, const char *dst) {
 	if(value == NULL) {
@@ -265,8 +266,9 @@ static void emit_load_address(Mips *mips, const Frame *frame,
 	case CIR_VAL_TEMP:
 		emit_load_word(mips, dst, slot_offset(mips, frame, value));
 		return;
+	case CIR_VAL_PARAM:
 	case CIR_VAL_CONST:
-		mips_unsupported(mips, "constant used as address");
+		mips_unsupported(mips, "constant or parameter used as address");
 		return;
 	}
 	mips_unsupported(mips, "unsupported address operand");
@@ -559,6 +561,9 @@ static void emit_inst(Mips *mips, const Frame *frame,
 		return;
 	case CIR_CALL:
 		emit_call(mips, frame, inst);
+		return;
+	case CIR_PHI:
+		mips_unsupported(mips, "SSA phi reached MIPS emitter");
 		return;
 	case CIR_BR:
 		if(inst->true_block == NULL) {

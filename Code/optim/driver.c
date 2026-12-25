@@ -7,34 +7,74 @@
 
 #define CIR_OPT_FIXPOINT_LIMIT 64u
 
+static void cleanup_fixpoint(CirModule *module, CirFunction *function) {
+	bool changed = false;
+	unsigned iteration = 0;
+	do {
+		changed = false;
+		if(cir_pass_constfold(module, function)) {
+			changed = true;
+		}
+		if(cir_pass_algebraic(module, function)) {
+			changed = true;
+		}
+		if(cir_pass_localmem(module, function)) {
+			changed = true;
+		}
+		if(cir_pass_simplifycfg(function)) {
+			changed = true;
+		}
+		if(cir_pass_dce(module, function)) {
+			changed = true;
+		}
+		++iteration;
+	} while(changed && iteration < CIR_OPT_FIXPOINT_LIMIT);
+}
+
+static void ssa_cleanup_fixpoint(CirModule *module, CirFunction *function) {
+	bool changed = false;
+	unsigned iteration = 0;
+	do {
+		changed = false;
+		if(cir_pass_constfold(module, function)) {
+			changed = true;
+		}
+		if(cir_pass_algebraic(module, function)) {
+			changed = true;
+		}
+		if(cir_pass_dce(module, function)) {
+			changed = true;
+		}
+		++iteration;
+	} while(changed && iteration < CIR_OPT_FIXPOINT_LIMIT);
+}
+
 void cir_optimize(CirModule *module) {
 	if(module == NULL || module->opt_level == 0) {
 		return;
 	}
-	// O2 currently shares the O1 cleanup schedule; SSA passes are not
-	// implemented yet.
+	module->ssa = false;
 	dq_foreach(module->functions, i) {
-		CirFunction *function = dq_at(module->functions, i);
-		bool changed = false;
-		unsigned iteration = 0;
-		do {
-			changed = false;
-			if(cir_pass_constfold(module, function)) {
-				changed = true;
-			}
-			if(cir_pass_algebraic(module, function)) {
-				changed = true;
-			}
-			if(cir_pass_localmem(module, function)) {
-				changed = true;
-			}
-			if(cir_pass_simplifycfg(function)) {
-				changed = true;
-			}
-			if(cir_pass_dce(module, function)) {
-				changed = true;
-			}
-			++iteration;
-		} while(changed && iteration < CIR_OPT_FIXPOINT_LIMIT);
+		cleanup_fixpoint(module, dq_at(module->functions, i));
 	}
+	if(module->opt_level >= 2) {
+		dq_foreach(module->functions, i) {
+			(void)cir_pass_mem2reg(module,
+								   dq_at(module->functions, i));
+		}
+		module->ssa = true;
+		dq_foreach(module->functions, i) {
+			ssa_cleanup_fixpoint(module, dq_at(module->functions, i));
+		}
+	}
+}
+
+void cir_out_of_ssa(CirModule *module) {
+	if(module == NULL || !module->ssa) {
+		return;
+	}
+	dq_foreach(module->functions, i) {
+		(void)cir_pass_out_of_ssa(module, dq_at(module->functions, i));
+	}
+	module->ssa = false;
 }

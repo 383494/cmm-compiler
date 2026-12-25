@@ -10,3 +10,4 @@ unsigned cir_value_int32_to_bits(int32_t value);
 bool cir_value_const_int(const CirValue *value, int32_t *out);
 CirValue *cir_value_int_constant(CirModule *module, Type *type,
 								 int32_t value);
+CirValue *cir_value_zero_constant(CirModule *module, Type *type);

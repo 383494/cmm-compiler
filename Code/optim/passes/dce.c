@@ -10,6 +10,7 @@ static bool removable(const CirInst *inst, const int *uses) {
 		return false;
 	}
 	switch(inst->op) {
+	case CIR_PHI:
 	case CIR_BIN:
 	case CIR_GEP:
 	case CIR_LOAD:

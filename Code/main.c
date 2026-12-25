@@ -109,6 +109,11 @@ int main(int argc, char **argv) {
 	if(cir != NULL && getenv("CMM_DUMP_CIR") != NULL) {
 		cir_dump(stderr, cir);
 	}
+	if(generated && cir != NULL && cir->ssa &&
+	   backend != CIR_BACKEND_LLVM) {
+		cir_out_of_ssa(cir);
+		generated = cir_verify(cir, stderr);
+	}
 	if(generated) {
 		FILE *out = stdout;
 		if(output != NULL) {

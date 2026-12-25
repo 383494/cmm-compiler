@@ -138,6 +138,8 @@ static const char *value_ref(Llvm *llvm, const CirValue *value) {
 		return const_text(llvm, value);
 	case CIR_VAL_GLOBAL:
 		return llvm_format(llvm, "@%s", value->name);
+	case CIR_VAL_PARAM:
+		return llvm_format(llvm, "%%a%u", value->id);
 	case CIR_VAL_TEMP:
 	case CIR_VAL_ADDR:
 	case CIR_VAL_SLOT:
@@ -280,6 +282,25 @@ static void emit_call(Llvm *llvm, const CirModule *module,
 	}
 }
 
+static void emit_phi(Llvm *llvm, const CirInst *inst) {
+	if(inst->result == NULL || inst->type == NULL ||
+	   dq_len(inst->phi.values) != dq_len(inst->phi.blocks)) {
+		llvm_error(llvm, "malformed phi");
+		return;
+	}
+	char *line = llvm_format(llvm, "  %s = phi %s", value_ref(llvm, inst->result), llvm_type(llvm, inst->type));
+	dq_foreach(inst->phi.values, i) {
+		CirValue *value = dq_at(inst->phi.values, i);
+		CirBlock *block = dq_at(inst->phi.blocks, i);
+		if(value == NULL || block == NULL) {
+			llvm_error(llvm, "malformed phi incoming");
+			return;
+		}
+		line = llvm_format(llvm, "%s%s [ %s, %%%s ]", line, i == 0 ? "" : ", ", value_ref(llvm, value), llvm_block(llvm, block));
+	}
+	llvm_line(llvm, "%s", line);
+}
+
 static void emit_inst(Llvm *llvm, const CirModule *module,
 					  const CirFunction *function, const CirInst *inst) {
 	switch(inst->op) {
@@ -347,6 +368,9 @@ static void emit_inst(Llvm *llvm, const CirModule *module,
 	}
 	case CIR_CALL:
 		emit_call(llvm, module, inst);
+		return;
+	case CIR_PHI:
+		emit_phi(llvm, inst);
 		return;
 	case CIR_BR:
 		if(inst->true_block == NULL) {

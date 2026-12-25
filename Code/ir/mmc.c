@@ -20,6 +20,7 @@ static Type *address_pointee(const CirValue *value) {
 	case CIR_VAL_GLOBAL:
 		return value->pointee;
 	case CIR_VAL_TEMP:
+	case CIR_VAL_PARAM:
 	case CIR_VAL_CONST:
 		return NULL;
 	}
@@ -131,6 +132,7 @@ static const char *addr_text(Emit *emit, const CirValue *value) {
 	case CIR_VAL_ADDR:
 	case CIR_VAL_TEMP:
 		return value->name;
+	case CIR_VAL_PARAM:
 	case CIR_VAL_CONST:
 		break;
 	}
@@ -149,6 +151,9 @@ static const char *load_text(Emit *emit, const CirValue *value) {
 	if(value->kind == CIR_VAL_ADDR || value->kind == CIR_VAL_TEMP) {
 		return emit_format(emit, "*%s", value->name);
 	}
+	if(value->kind == CIR_VAL_PARAM) {
+		return value->name;
+	}
 	return value->name;
 }
 
@@ -166,6 +171,7 @@ static const char *store_text(Emit *emit, const CirValue *value) {
 	emit->ok = false;
 	return "#0";
 }
+
 
 static const char *arg_text(Emit *emit, const CirValue *value) {
 	Type *pointee = value != NULL ? address_pointee(value) : NULL;
@@ -355,6 +361,9 @@ static void emit_inst(Emit *emit, const CirInst *inst) {
 		return;
 	case CIR_CALL:
 		emit_call(emit, inst);
+		return;
+	case CIR_PHI:
+		emit_unsupported(emit, "SSA phi reached MMC emitter");
 		return;
 	case CIR_BR:
 		if(inst->true_block == NULL) {

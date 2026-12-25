@@ -1,6 +1,7 @@
 #include "cir.h"
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -118,6 +119,9 @@ void cir_module_free(CirModule *module) {
 				CirInst *inst = dq_at(block->insts, k);
 				if(inst->op == CIR_CALL) {
 					dq_free_handle(inst->args);
+				} else if(inst->op == CIR_PHI) {
+					dq_free_handle(inst->phi.values);
+					dq_free_handle(inst->phi.blocks);
 				}
 			}
 			dq_free_handle(block->insts);
@@ -208,6 +212,15 @@ static void dump_inst(FILE *out, const CirInst *inst) {
 			fprintf(out, "%s", value_text(dq_at(inst->args, i)));
 		}
 		fprintf(out, ")");
+		break;
+	case CIR_PHI:
+		fprintf(out, "%s = phi", value_text(inst->result));
+		dq_foreach(inst->phi.values, i) {
+			CirBlock *block = i < dq_len(inst->phi.blocks)
+								  ? dq_at(inst->phi.blocks, i)
+								  : NULL;
+			fprintf(out, " [%s, %s]", value_text(dq_at(inst->phi.values, i)), block != NULL && block->name != NULL ? block->name : "<null>");
+		}
 		break;
 	case CIR_BR:
 		fprintf(out, "br %s", inst->true_block != NULL ? inst->true_block->name : "<null>");
@@ -313,6 +326,7 @@ static Type *value_pointee(const CirValue *value) {
 	case CIR_VAL_GLOBAL:
 		return value->pointee;
 	case CIR_VAL_TEMP:
+	case CIR_VAL_PARAM:
 	case CIR_VAL_CONST:
 		return NULL;
 	}
@@ -361,6 +375,306 @@ static const CirFunction *find_function(const CirModule *module,
 	return NULL;
 }
 
+typedef struct {
+	size_t count;
+	size_t words;
+	uint64_t *bits;
+	CirBlock **blocks;
+	size_t *index_by_id;
+	unsigned max_id;
+	unsigned value_limit;
+	bool *pred;   // count * count, pred[to * count + from]
+} VerifyDom;
+
+static void verify_dom_free(VerifyDom *dom) {
+	free(dom->bits);
+	free(dom->blocks);
+	free(dom->index_by_id);
+	free(dom->pred);
+	memset(dom, 0, sizeof *dom);
+}
+
+static bool verify_dom_build(const CirFunction *function,
+							 unsigned value_limit, VerifyDom *dom) {
+	memset(dom, 0, sizeof *dom);
+	dom->value_limit = value_limit;
+	dom->count = dq_len(function->blocks);
+	if(dom->count == 0) {
+		return false;
+	}
+	dom->blocks = calloc(dom->count, sizeof *dom->blocks);
+	if(dom->blocks == NULL) {
+		return false;
+	}
+	unsigned max_id = 0;
+	dq_foreach(function->blocks, i) {
+		CirBlock *block = dq_at(function->blocks, i);
+		dom->blocks[i] = block;
+		if(block->id > max_id) {
+			max_id = block->id;
+		}
+	}
+	dom->max_id = max_id;
+	dom->index_by_id = malloc(((size_t)max_id + 1) * sizeof *dom->index_by_id);
+	if(dom->index_by_id == NULL) {
+		verify_dom_free(dom);
+		return false;
+	}
+	for(size_t i = 0; i <= max_id; ++i) {
+		dom->index_by_id[i] = (size_t)-1;
+	}
+	for(size_t i = 0; i < dom->count; ++i) {
+		dom->index_by_id[dom->blocks[i]->id] = i;
+	}
+	dom->words = (dom->count + 63u) / 64u;
+	dom->bits = calloc(dom->count * dom->words, sizeof *dom->bits);
+	dom->pred = calloc(dom->count * dom->count, sizeof *dom->pred);
+	if(dom->bits == NULL || dom->pred == NULL) {
+		verify_dom_free(dom);
+		return false;
+	}
+	for(size_t i = 0; i < dom->count; ++i) {
+		CirBlock *block = dom->blocks[i];
+		if(dq_empty(block->insts)) {
+			continue;
+		}
+		CirInst *term = dq_back(block->insts);
+		CirBlock *targets[2] = {NULL, NULL};
+		size_t target_count = 0;
+		if(term->op == CIR_BR) {
+			targets[target_count++] = term->true_block;
+		} else if(term->op == CIR_CONDBR) {
+			targets[target_count++] = term->true_block;
+			targets[target_count++] = term->false_block;
+		}
+		for(size_t k = 0; k < target_count; ++k) {
+			CirBlock *target = targets[k];
+			if(target == NULL || target->id > max_id) {
+				continue;
+			}
+			size_t to = dom->index_by_id[target->id];
+			if(to != (size_t)-1) {
+				dom->pred[to * dom->count + i] = true;
+			}
+		}
+	}
+	for(size_t i = 0; i < dom->count; ++i) {
+		if(i == 0) {
+			dom->bits[0] |= 1ULL;
+		} else {
+			for(size_t j = 0; j < dom->count; ++j) {
+				dom->bits[i * dom->words + j / 64u] |=
+					1ULL << (j % 64u);
+			}
+		}
+	}
+	uint64_t *tmp = calloc(dom->words, sizeof *tmp);
+	if(tmp == NULL) {
+		verify_dom_free(dom);
+		return false;
+	}
+	bool changed = true;
+	while(changed) {
+		changed = false;
+		for(size_t i = 1; i < dom->count; ++i) {
+			bool first = true;
+			for(size_t p = 0; p < dom->count; ++p) {
+				if(!dom->pred[i * dom->count + p]) {
+					continue;
+				}
+				if(first) {
+					memcpy(tmp, dom->bits + p * dom->words, dom->words * sizeof *tmp);
+					first = false;
+				} else {
+					for(size_t w = 0; w < dom->words; ++w) {
+						tmp[w] &= dom->bits[p * dom->words + w];
+					}
+				}
+			}
+			if(first) {
+				memset(tmp, 0, dom->words * sizeof *tmp);
+			}
+			tmp[i / 64u] |= 1ULL << (i % 64u);
+			uint64_t *row = dom->bits + i * dom->words;
+			for(size_t w = 0; w < dom->words; ++w) {
+				if(row[w] != tmp[w]) {
+					row[w] = tmp[w];
+					changed = true;
+				}
+			}
+		}
+	}
+	free(tmp);
+	return true;
+}
+
+static bool verify_dom_dominates(const VerifyDom *dom, const CirBlock *a,
+								 const CirBlock *b) {
+	if(dom == NULL || a == NULL || b == NULL || a->id > dom->max_id ||
+	   b->id > dom->max_id) {
+		return false;
+	}
+	size_t ia = dom->index_by_id[a->id];
+	size_t ib = dom->index_by_id[b->id];
+	if(ia == (size_t)-1 || ib == (size_t)-1) {
+		return false;
+	}
+	return (dom->bits[ib * dom->words + ia / 64u] &
+			(1ULL << (ia % 64u))) != 0;
+}
+
+static bool ssa_use_valid(const VerifyDom *dom,
+						  CirBlock *const *def_block,
+						  const long *def_pos, const CirValue *value,
+						  const CirBlock *use_block, long use_index) {
+	if(value == NULL || value->id == 0 ||
+	   value->id > dom->value_limit) {
+		return false;
+	}
+	if(value->kind == CIR_VAL_CONST || value->kind == CIR_VAL_GLOBAL) {
+		return true;
+	}
+	CirBlock *db = def_block[value->id];
+	if(db == NULL) {
+		return false;
+	}
+	if(db == use_block) {
+		if(def_pos[value->id] < 0) {
+			return true;
+		}
+		if(use_index >= 0 && def_pos[value->id] >= use_index) {
+			return false;
+		}
+		return true;
+	}
+	return verify_dom_dominates(dom, db, use_block);
+}
+
+static bool verify_ssa_function(const CirModule *module,
+								const CirFunction *function,
+								CirBlock *const *def_block,
+								const long *def_pos, FILE *err) {
+	bool ok = false;
+	VerifyDom dom;
+	if(!verify_dom_build(function, module->next_value, &dom)) {
+		fprintf(err, "IR verifier: cannot build dominance for '%s'\n", function->name);
+		return false;
+	}
+#define SFAIL(...)                 \
+	do {                           \
+		fprintf(err, __VA_ARGS__); \
+		goto done;                 \
+	} while(0)
+	dq_foreach(function->blocks, bi) {
+		CirBlock *block = dq_at(function->blocks, bi);
+		if(block->id > dom.max_id ||
+		   dom.index_by_id[block->id] == (size_t)-1) {
+			SFAIL("IR verifier: block missing from dominance in '%s'\n",
+				  function->name);
+		}
+		size_t bidx = dom.index_by_id[block->id];
+		size_t pred_count = 0;
+		for(size_t p = 0; p < dom.count; ++p) {
+			if(dom.pred[bidx * dom.count + p]) {
+				++pred_count;
+			}
+		}
+		bool saw_non_phi = false;
+		dq_foreach(block->insts, j) {
+			CirInst *inst = dq_at(block->insts, j);
+			if(inst->op == CIR_PHI) {
+				if(saw_non_phi) {
+					SFAIL("IR verifier: phi after non-phi in '%s'\n",
+						  function->name);
+				}
+				size_t count = dq_len(inst->phi.values);
+				if(count != dq_len(inst->phi.blocks) ||
+				   count != pred_count) {
+					SFAIL("IR verifier: phi predecessor mismatch in '%s'\n",
+						  function->name);
+				}
+				for(size_t k = 0; k < count; ++k) {
+					CirBlock *incoming =
+						dq_at(inst->phi.blocks, k);
+					if(incoming == NULL || incoming->id > dom.max_id ||
+					   dom.index_by_id[incoming->id] == (size_t)-1 ||
+					   !dom.pred[bidx * dom.count +
+								 dom.index_by_id[incoming->id]]) {
+						SFAIL("IR verifier: invalid phi incoming block in '%s'\n",
+							  function->name);
+					}
+					for(size_t q = 0; q < k; ++q) {
+						if(dq_at(inst->phi.blocks, q) == incoming) {
+							SFAIL("IR verifier: duplicate phi incoming block in '%s'\n",
+								  function->name);
+						}
+					}
+					CirValue *value =
+						dq_at(inst->phi.values, k);
+					if(value == inst->result) {
+						continue;
+					}
+					long term_pos =
+						dq_empty(incoming->insts)
+							? -1
+							: (long)(dq_len(incoming->insts) - 1);
+					if(!ssa_use_valid(&dom, def_block, def_pos, value, incoming, term_pos)) {
+						SFAIL("IR verifier: phi incoming value not dominated in '%s'\n",
+							  function->name);
+					}
+				}
+				continue;
+			}
+			saw_non_phi = true;
+			long use_index = (long)j;
+#define CHECK_USE(value)                                                          \
+	do {                                                                          \
+		if((value) != NULL &&                                                     \
+		   !ssa_use_valid(&dom, def_block, def_pos, (value), block, use_index)) { \
+			SFAIL("IR verifier: SSA use not dominated in '%s'\n",                 \
+				  function->name);                                                \
+		}                                                                         \
+	} while(0)
+			switch(inst->op) {
+			case CIR_ALLOCA:
+				break;
+			case CIR_LOAD:
+				CHECK_USE(inst->a);
+				break;
+			case CIR_STORE:
+			case CIR_COPY:
+			case CIR_BIN:
+			case CIR_CONDBR:
+				CHECK_USE(inst->a);
+				CHECK_USE(inst->b);
+				break;
+			case CIR_GEP:
+				CHECK_USE(inst->a);
+				CHECK_USE(inst->b);
+				break;
+			case CIR_CALL:
+				dq_foreach(inst->args, k) {
+					CHECK_USE(dq_at(inst->args, k));
+				}
+				break;
+			case CIR_RET:
+				CHECK_USE(inst->a);
+				break;
+			case CIR_PHI:
+				break;
+			case CIR_BR:
+				break;
+			}
+#undef CHECK_USE
+		}
+	}
+	ok = true;
+done:
+#undef SFAIL
+	verify_dom_free(&dom);
+	return ok;
+}
+
 static bool verify_function(const CirModule *module,
 							const CirFunction *function,
 							CirValue *const *by_id, FILE *err) {
@@ -368,11 +682,20 @@ static bool verify_function(const CirModule *module,
 	bool *defined = calloc((size_t)module->next_value + 1, sizeof *defined);
 	bool *block_seen = calloc((size_t)module->next_block + 1,
 							  sizeof *block_seen);
+	CirBlock **def_block = calloc((size_t)module->next_value + 1,
+								  sizeof *def_block);
+	long *def_pos = malloc(((size_t)module->next_value + 1) * sizeof *def_pos);
 	STRMAP_T(int) block_names = NULL;
-	if(defined == NULL || block_seen == NULL) {
+	if(defined == NULL || block_seen == NULL || def_block == NULL ||
+	   def_pos == NULL) {
 		free(defined);
 		free(block_seen);
+		free(def_block);
+		free(def_pos);
 		return false;
+	}
+	for(unsigned i = 0; i <= module->next_value; ++i) {
+		def_pos[i] = -2;
 	}
 
 #define VFAIL(...)                 \
@@ -400,12 +723,29 @@ static bool verify_function(const CirModule *module,
 		Type *expected = dq_at(function->sig->func.params, i);
 		CirValue *param = dq_at(function->params, i);
 		if(!check_operand(module, by_id, param, err) ||
-		   (param->kind != CIR_VAL_SLOT &&
-			param->kind != CIR_VAL_ADDR) ||
-		   param->type->kind != TY_PTR || param->pointee != expected ||
-		   !type_valid(expected)) {
+		   !type_valid(expected) || defined[param->id]) {
 			VFAIL("IR verifier: invalid parameter %zu in '%s'\n", i, function->name);
 		}
+		bool scalar = expected->kind == TY_INT ||
+					  expected->kind == TY_FLOAT ||
+					  expected->kind == TY_PTR;
+		if(param->kind == CIR_VAL_PARAM) {
+			if(!scalar || param->type != expected ||
+			   value_pointee(param) != NULL) {
+				VFAIL("IR verifier: invalid parameter %zu in '%s'\n", i, function->name);
+			}
+		} else if(param->kind == CIR_VAL_SLOT ||
+				  param->kind == CIR_VAL_ADDR) {
+			if(param->type == NULL || param->type->kind != TY_PTR ||
+			   param->pointee != expected) {
+				VFAIL("IR verifier: invalid parameter %zu in '%s'\n", i, function->name);
+			}
+		} else {
+			VFAIL("IR verifier: invalid parameter %zu in '%s'\n", i, function->name);
+		}
+		defined[param->id] = true;
+		def_block[param->id] = function->entry;
+		def_pos[param->id] = -1;
 	}
 
 	dq_foreach(function->blocks, i) {
@@ -615,6 +955,36 @@ static bool verify_function(const CirModule *module,
 					VFAIL("IR verifier: malformed call result\n");
 				}
 				break;
+			case CIR_PHI: {
+				if(!module->ssa) {
+					VFAIL("IR verifier: phi in non-SSA module\n");
+				}
+				if(inst->result == NULL || inst->type == NULL ||
+				   !type_is_scalar(inst->type) ||
+				   !type_valid(inst->type) || inst->a != NULL ||
+				   inst->b != NULL ||
+				   dq_len(inst->phi.values) !=
+					   dq_len(inst->phi.blocks)) {
+					VFAIL("IR verifier: malformed phi\n");
+				}
+				dq_foreach(inst->phi.values, k) {
+					CirValue *value = dq_at(inst->phi.values, k);
+					if(!check_operand(module, by_id, value, err) ||
+					   value->type != inst->type) {
+						VFAIL("IR verifier: malformed phi operand\n");
+					}
+				}
+				dq_foreach(inst->phi.blocks, k) {
+					CirBlock *incoming = dq_at(inst->phi.blocks, k);
+					if(!block_in_function(function, incoming)) {
+						VFAIL("IR verifier: malformed phi block\n");
+					}
+				}
+				if(!define_result(module, by_id, defined, inst, CIR_VAL_TEMP, inst->type, err)) {
+					VFAIL("IR verifier: malformed phi result\n");
+				}
+				break;
+			}
 			case CIR_BR:
 				if(inst->result != NULL ||
 				   !block_in_function(function, inst->true_block)) {
@@ -653,17 +1023,30 @@ static bool verify_function(const CirModule *module,
 				break;
 			}
 		}
+		dq_foreach(block->insts, j) {
+			CirInst *inst = dq_at(block->insts, j);
+			if(inst->result != NULL) {
+				def_block[inst->result->id] = block;
+				def_pos[inst->result->id] = (long)j;
+			}
+		}
 		if(dq_empty(block->insts) ||
 		   !is_terminator(dq_back(block->insts))) {
 			VFAIL("IR verifier: block '%s' has no terminator\n",
 				  block->name);
 		}
 	}
+	if(module->ssa &&
+	   !verify_ssa_function(module, function, def_block, def_pos, err)) {
+		goto done;
+	}
 	ok = true;
 done:
 	strmap_free_handle(block_names);
 	free(defined);
 	free(block_seen);
+	free(def_block);
+	free(def_pos);
 #undef VFAIL
 	return ok;
 }
@@ -692,6 +1075,13 @@ bool cir_verify(const CirModule *module, FILE *err) {
 		case CIR_VAL_TEMP:
 			if(value_pointee(value) != NULL) {
 				fprintf(err, "IR verifier: scalar value has a pointee\n");
+				goto done;
+			}
+			break;
+		case CIR_VAL_PARAM:
+			if(value_pointee(value) != NULL ||
+			   !type_is_scalar(value->type)) {
+				fprintf(err, "IR verifier: malformed parameter value\n");
 				goto done;
 			}
 			break;

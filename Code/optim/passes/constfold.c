@@ -74,7 +74,7 @@ bool cir_pass_constfold(CirModule *module, CirFunction *function) {
 				if(cir_edit_replace_uses(function, inst->result, constant)) {
 					changed = true;
 				}
-			} else if(inst->op == CIR_CONDBR) {
+			} else if(inst->op == CIR_CONDBR && !module->ssa) {
 				int32_t lhs = 0;
 				int32_t rhs = 0;
 				if(!cir_value_const_int(inst->a, &lhs) ||

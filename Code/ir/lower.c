@@ -196,14 +196,23 @@ static CirValue *bind_param(Lower *lower, const ParamDec *param) {
 		lower_error(lower, "missing parameter information");
 		return NULL;
 	}
+	if(is_aggregate(var->type)) {
+		CirValue *value = cir_value_new(
+			lower->module, CIR_VAL_ADDR, new_storage_name(lower, var->name), type_ptr(lower->module->types), var->type);
+		dq_push_back_handle(lower->fn->params, value);
+		bind_var(lower, var, value);
+		return value;
+	}
 	CirValue *value = cir_value_new(
-		lower->module,
-		is_aggregate(var->type) ? CIR_VAL_ADDR : CIR_VAL_SLOT,
-		new_storage_name(lower, var->name),
-		type_ptr(lower->module->types),
-		var->type);
+		lower->module, CIR_VAL_PARAM, new_storage_name(lower, var->name), var->type, NULL);
 	dq_push_back_handle(lower->fn->params, value);
-	bind_var(lower, var, value);
+	CirValue *slot = new_slot(lower, var->name, var->type);
+	bind_var(lower, var, slot);
+	CirInst *store = cir_inst_new(lower->module, CIR_STORE);
+	store->a = slot;
+	store->b = value;
+	store->type = var->type;
+	append(lower, store);
 	return value;
 }
 

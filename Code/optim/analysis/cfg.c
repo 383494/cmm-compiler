@@ -4,8 +4,12 @@
 
 struct CirCfg {
 	unsigned max_id;
+	size_t block_count;
+	CirBlock **blocks;
 	size_t *in_offset;   // indexed by block id, length max_id + 2
 	CirCfgEdge *in_edges;
+	size_t *out_offset;   // indexed by block id, length max_id + 2
+	CirCfgEdge *out_edges;
 	bool *reachable;   // indexed by block id, length max_id + 1
 };
 
@@ -31,8 +35,15 @@ static void count_incoming(CirCfg *cfg, size_t *counts,
 	}
 }
 
-static void add_incoming(CirCfg *cfg, size_t *cursor, CirBlock *from,
-						 CirBlock *to, CirEdgeKind kind) {
+static void count_outgoing(CirCfg *cfg, size_t *counts,
+						   const CirBlock *from, const CirBlock *target) {
+	if(edge_target_valid(cfg, target)) {
+		counts[from->id]++;
+	}
+}
+
+static void add_edge(CirCfg *cfg, size_t *cursor, CirBlock *from,
+					 CirBlock *to, CirEdgeKind kind) {
 	if(!edge_target_valid(cfg, to)) {
 		return;
 	}
@@ -40,6 +51,17 @@ static void add_incoming(CirCfg *cfg, size_t *cursor, CirBlock *from,
 	cfg->in_edges[slot].from = from;
 	cfg->in_edges[slot].to = to;
 	cfg->in_edges[slot].kind = kind;
+}
+
+static void add_out_edge(CirCfg *cfg, size_t *cursor, CirBlock *from,
+						 CirBlock *to, CirEdgeKind kind) {
+	if(!edge_target_valid(cfg, to)) {
+		return;
+	}
+	size_t slot = cursor[from->id]++;
+	cfg->out_edges[slot].from = from;
+	cfg->out_edges[slot].to = to;
+	cfg->out_edges[slot].kind = kind;
 }
 
 static void collect_reachable(CirCfg *cfg, const CirFunction *function) {
@@ -79,13 +101,26 @@ CirCfg *cir_cfg_build(const CirFunction *function) {
 	if(cfg == NULL) {
 		abort();
 	}
+	cfg->block_count = dq_len(function->blocks);
+	cfg->blocks = calloc(cfg->block_count > 0 ? cfg->block_count : 1,
+						 sizeof *cfg->blocks);
+	if(cfg->blocks == NULL) {
+		abort();
+	}
+	dq_foreach(function->blocks, i) {
+		cfg->blocks[i] = dq_at(function->blocks, i);
+	}
 	cfg->max_id = block_id_bound(function);
-	size_t *counts = calloc((size_t)cfg->max_id + 1, sizeof *counts);
+	size_t *in_counts = calloc((size_t)cfg->max_id + 1, sizeof *in_counts);
+	size_t *out_counts = calloc((size_t)cfg->max_id + 1, sizeof *out_counts);
 	cfg->in_offset =
 		calloc((size_t)cfg->max_id + 2, sizeof *cfg->in_offset);
+	cfg->out_offset =
+		calloc((size_t)cfg->max_id + 2, sizeof *cfg->out_offset);
 	cfg->reachable = calloc((size_t)cfg->max_id + 1,
 							sizeof *cfg->reachable);
-	if(counts == NULL || cfg->in_offset == NULL ||
+	if(in_counts == NULL || out_counts == NULL ||
+	   cfg->in_offset == NULL || cfg->out_offset == NULL ||
 	   cfg->reachable == NULL) {
 		abort();
 	}
@@ -97,28 +132,43 @@ CirCfg *cir_cfg_build(const CirFunction *function) {
 		}
 		CirInst *term = dq_back(block->insts);
 		if(term->op == CIR_BR) {
-			count_incoming(cfg, counts, term->true_block);
+			count_incoming(cfg, in_counts, term->true_block);
+			count_outgoing(cfg, out_counts, block, term->true_block);
 		} else if(term->op == CIR_CONDBR) {
-			count_incoming(cfg, counts, term->true_block);
-			count_incoming(cfg, counts, term->false_block);
+			count_incoming(cfg, in_counts, term->true_block);
+			count_incoming(cfg, in_counts, term->false_block);
+			count_outgoing(cfg, out_counts, block, term->true_block);
+			count_outgoing(cfg, out_counts, block, term->false_block);
 		}
 	}
 	for(unsigned id = 0; id <= cfg->max_id; ++id) {
-		cfg->in_offset[id + 1] = cfg->in_offset[id] + counts[id];
+		cfg->in_offset[id + 1] = cfg->in_offset[id] + in_counts[id];
+		cfg->out_offset[id + 1] = cfg->out_offset[id] + out_counts[id];
 	}
-	size_t edge_count = cfg->in_offset[cfg->max_id + 1];
-	if(edge_count > 0) {
-		cfg->in_edges = calloc(edge_count, sizeof *cfg->in_edges);
+	size_t in_edge_count = cfg->in_offset[cfg->max_id + 1];
+	if(in_edge_count > 0) {
+		cfg->in_edges = calloc(in_edge_count, sizeof *cfg->in_edges);
 		if(cfg->in_edges == NULL) {
 			abort();
 		}
 	}
-	size_t *cursor = calloc((size_t)cfg->max_id + 1, sizeof *cursor);
-	if(cursor == NULL) {
+	size_t out_edge_count = cfg->out_offset[cfg->max_id + 1];
+	if(out_edge_count > 0) {
+		cfg->out_edges = calloc(out_edge_count, sizeof *cfg->out_edges);
+		if(cfg->out_edges == NULL) {
+			abort();
+		}
+	}
+	size_t *in_cursor =
+		calloc((size_t)cfg->max_id + 1, sizeof *in_cursor);
+	size_t *out_cursor =
+		calloc((size_t)cfg->max_id + 1, sizeof *out_cursor);
+	if(in_cursor == NULL || out_cursor == NULL) {
 		abort();
 	}
 	for(unsigned id = 0; id <= cfg->max_id; ++id) {
-		cursor[id] = cfg->in_offset[id];
+		in_cursor[id] = cfg->in_offset[id];
+		out_cursor[id] = cfg->out_offset[id];
 	}
 	dq_foreach(function->blocks, i) {
 		CirBlock *block = dq_at(function->blocks, i);
@@ -127,14 +177,19 @@ CirCfg *cir_cfg_build(const CirFunction *function) {
 		}
 		CirInst *term = dq_back(block->insts);
 		if(term->op == CIR_BR) {
-			add_incoming(cfg, cursor, block, term->true_block, CIR_EDGE_BR);
+			add_edge(cfg, in_cursor, block, term->true_block, CIR_EDGE_BR);
+			add_out_edge(cfg, out_cursor, block, term->true_block, CIR_EDGE_BR);
 		} else if(term->op == CIR_CONDBR) {
-			add_incoming(cfg, cursor, block, term->true_block, CIR_EDGE_CONDBR_TRUE);
-			add_incoming(cfg, cursor, block, term->false_block, CIR_EDGE_CONDBR_FALSE);
+			add_edge(cfg, in_cursor, block, term->true_block, CIR_EDGE_CONDBR_TRUE);
+			add_edge(cfg, in_cursor, block, term->false_block, CIR_EDGE_CONDBR_FALSE);
+			add_out_edge(cfg, out_cursor, block, term->true_block, CIR_EDGE_CONDBR_TRUE);
+			add_out_edge(cfg, out_cursor, block, term->false_block, CIR_EDGE_CONDBR_FALSE);
 		}
 	}
-	free(cursor);
-	free(counts);
+	free(in_cursor);
+	free(out_cursor);
+	free(in_counts);
+	free(out_counts);
 	collect_reachable(cfg, function);
 	return cfg;
 }
@@ -143,8 +198,11 @@ void cir_cfg_free(CirCfg *cfg) {
 	if(cfg == NULL) {
 		return;
 	}
+	free(cfg->blocks);
 	free(cfg->in_offset);
 	free(cfg->in_edges);
+	free(cfg->out_offset);
+	free(cfg->out_edges);
 	free(cfg->reachable);
 	free(cfg);
 }
@@ -176,4 +234,36 @@ const CirCfgEdge *cir_cfg_incoming_edge(const CirCfg *cfg,
 		return NULL;
 	}
 	return &cfg->in_edges[begin + index];
+}
+
+size_t cir_cfg_block_count(const CirCfg *cfg) {
+	return cfg != NULL ? cfg->block_count : 0;
+}
+
+CirBlock *cir_cfg_block_at(const CirCfg *cfg, size_t index) {
+	if(cfg == NULL || index >= cfg->block_count) {
+		return NULL;
+	}
+	return cfg->blocks[index];
+}
+
+size_t cir_cfg_successor_count(const CirCfg *cfg, const CirBlock *block) {
+	if(!block_valid(cfg, block)) {
+		return 0;
+	}
+	return cfg->out_offset[block->id + 1] - cfg->out_offset[block->id];
+}
+
+const CirCfgEdge *cir_cfg_successor_edge(const CirCfg *cfg,
+										 const CirBlock *block,
+										 size_t index) {
+	if(!block_valid(cfg, block)) {
+		return NULL;
+	}
+	size_t begin = cfg->out_offset[block->id];
+	size_t end = cfg->out_offset[block->id + 1];
+	if(index >= end - begin) {
+		return NULL;
+	}
+	return &cfg->out_edges[begin + index];
 }

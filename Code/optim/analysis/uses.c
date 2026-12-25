@@ -30,6 +30,11 @@ void cir_uses_adjust_inst(int *uses, const CirInst *inst, int delta) {
 			adjust_operand(uses, dq_at(inst->args, i), delta);
 		}
 		break;
+	case CIR_PHI:
+		dq_foreach(inst->phi.values, i) {
+			adjust_operand(uses, dq_at(inst->phi.values, i), delta);
+		}
+		break;
 	case CIR_RET:
 		adjust_operand(uses, inst->a, delta);
 		break;

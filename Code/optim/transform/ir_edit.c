@@ -25,13 +25,46 @@ bool cir_edit_replace_uses(CirFunction *function, CirValue *from,
 						changed = true;
 					}
 				}
+			} else if(inst->op == CIR_PHI) {
+				dq_foreach(inst->phi.values, k) {
+					if(dq_at(inst->phi.values, k) == from) {
+						dq_at(inst->phi.values, k) = to;
+						changed = true;
+					}
+				}
 			}
 		}
 	}
 	return changed;
 }
 
+void cir_edit_free_inst_aux(CirInst *inst) {
+	if(inst == NULL) {
+		return;
+	}
+	if(inst->op == CIR_CALL) {
+		dq_free_handle(inst->args);
+	} else if(inst->op == CIR_PHI) {
+		dq_free_handle(inst->phi.values);
+		dq_free_handle(inst->phi.blocks);
+	}
+}
+
+void cir_edit_insert_inst(CirBlock *block, size_t index, CirInst *inst) {
+	size_t count = dq_len(block->insts);
+	if(index > count) {
+		index = count;
+	}
+	dq_push_back_handle(block->insts, NULL);
+	for(size_t i = count; i > index; --i) {
+		dq_at(block->insts, i) = dq_at(block->insts, i - 1);
+	}
+	dq_at(block->insts, index) = inst;
+}
+
 void cir_edit_erase_inst(CirBlock *block, size_t index) {
+	CirInst *removed = dq_at(block->insts, index);
+	cir_edit_free_inst_aux(removed);
 	size_t count = dq_len(block->insts);
 	for(size_t i = index; i + 1 < count; ++i) {
 		dq_at(block->insts, i) = dq_at(block->insts, i + 1);

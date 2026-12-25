@@ -15,7 +15,8 @@ typedef struct CirValue CirValue;
 typedef struct CirGlobal CirGlobal;
 
 typedef enum {
-	CIR_VAL_TEMP,     // scalar temporary
+	CIR_VAL_TEMP,     // scalar temporary / SSA value
+	CIR_VAL_PARAM,    // scalar function parameter value
 	CIR_VAL_ADDR,     // computed address
 	CIR_VAL_CONST,    // literal, including #0
 	CIR_VAL_SLOT,     // named local storage
@@ -46,6 +47,7 @@ typedef enum {
 	CIR_COPY,
 	CIR_BIN,
 	CIR_CALL,
+	CIR_PHI,
 	CIR_BR,
 	CIR_CONDBR,
 	CIR_RET,
@@ -90,6 +92,10 @@ struct CirInst {
 		struct {
 			int offset;   // CIR_GEP byte offset
 		};
+		struct {
+			DEQUE_T(CirValue *) values;   // CIR_PHI incoming values
+			DEQUE_T(CirBlock *) blocks;   // CIR_PHI incoming blocks
+		} phi;
 	};
 };
 
@@ -129,6 +135,7 @@ struct CirModule {
 	unsigned next_block;
 	unsigned next_function;
 	unsigned opt_level;
+	bool ssa;   // module is in SSA form between mem2reg and out-of-SSA
 };
 
 CirModule *cir_module_new(TypeTable *types);

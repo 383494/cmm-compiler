@@ -28,3 +28,9 @@ size_t cir_cfg_incoming_count(const CirCfg *cfg, const CirBlock *block);
 const CirCfgEdge *cir_cfg_incoming_edge(const CirCfg *cfg,
 										const CirBlock *block,
 										size_t index);
+size_t cir_cfg_block_count(const CirCfg *cfg);
+CirBlock *cir_cfg_block_at(const CirCfg *cfg, size_t index);
+size_t cir_cfg_successor_count(const CirCfg *cfg, const CirBlock *block);
+const CirCfgEdge *cir_cfg_successor_edge(const CirCfg *cfg,
+										 const CirBlock *block,
+										 size_t index);
