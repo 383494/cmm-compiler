@@ -141,7 +141,7 @@ for source in "$suite_dir"/*.cmm; do
         : >"$tmp_out"
         : >"$tmp_err"
         status=0
-        "$parser" -O"$opt_level" -b "$backend" "$tmp_source" "$tmp_ir" \
+        "$parser" -i cmm -O"$opt_level" -b "$backend" "$tmp_source" "$tmp_ir" \
             >"$tmp_out" 2>&1 || status=$?
         [ "$status" -eq 0 ] || fail "$name (-O$opt_level): compiler exited $status"
         grep -q '^Error type ' "$tmp_out" &&

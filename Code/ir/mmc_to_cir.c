@@ -40,7 +40,7 @@ typedef struct RawInst {
 	RawOp op;
 	int line;
 	const char *label;    // LABEL / GOTO / IF target
-	const char *name;     // DEC, READ, ASSIGN lhs, CALL result
+	const char *name;     // DEC, READ, ASSIGN lhs, CALL result (may be NULL)
 	const char *callee;   // CALL
 	bool lhs_deref;
 	bool has_bin;
@@ -49,7 +49,6 @@ typedef struct RawInst {
 	Operand b;
 	const char *cmp;
 	int dec_size;
-	DEQUE_T(Operand) args;   // CALL args in source parameter order
 } RawInst;
 
 typedef struct RawFunction {
@@ -63,38 +62,22 @@ typedef struct NameUse {
 	const char *name;
 	int first_func;
 	bool shared;
-	bool has_dec;
-	unsigned dec_size;
-	int dec_line;
 	bool has_param;
-	int param_func;
-	int param_line;
-	int line;
+	unsigned dec_count;
+	unsigned dec_size;
+	int dec_func;
+	bool read_before_write_non_main;
 } NameUse;
-
-typedef enum {
-	SYM_UNKNOWN,
-	SYM_INT,
-	SYM_PTR,
-	SYM_AGG,
-} SymKind;
-
-typedef struct PtrExpr {
-	CirValue *base;    // address value: SLOT, GLOBAL, or ADDR
-	CirValue *index;   // i32 element index, or NULL
-	int offset;        // byte offset
-} PtrExpr;
 
 typedef struct Sym {
 	const char *name;
-	SymKind kind;
 	bool is_global;
 	bool is_param;
 	bool is_agg;
 	unsigned dec_size;
 	int func_index;
 	CirValue *storage;
-	PtrExpr *ptr;
+	CirValue *param_val;
 } Sym;
 
 typedef struct FuncInfo {
@@ -112,7 +95,6 @@ typedef struct Trans {
 	bool ok;
 	unsigned next_temp;
 	unsigned next_block;
-	Type *agg_param_type;
 	DEQUE_T(RawFunction) raw_funcs;
 	DEQUE_T(FuncInfo *) funcs;
 	STRMAP_T(FuncInfo *) func_by_name;
@@ -125,10 +107,6 @@ typedef struct Trans {
 static void trans_cleanup(Trans *t, bool keep_module) {
 	dq_foreach(t->raw_funcs, i) {
 		RawFunction *f = &dq_at(t->raw_funcs, i);
-		dq_foreach(f->insts, j) {
-			RawInst *inst = &dq_at(f->insts, j);
-			dq_free_handle(inst->args);
-		}
 		dq_free_handle(f->insts);
 		dq_free_handle(f->params);
 	}
@@ -174,25 +152,32 @@ static bool fail(Trans *t, int line, const char *format, ...) {
 
 static bool is_name(const char *text) {
 	if(text == NULL || text[0] == '\0' ||
-	   !(isalpha((unsigned char)text[0]) || text[0] == '_')) {
+	   text[0] == '#' || text[0] == '&' || text[0] == '*' ||
+	   text[0] == ':') {
 		return false;
 	}
-	for(const char *p = text + 1; *p != '\0'; ++p) {
-		if(!(isalnum((unsigned char)*p) || *p == '_')) {
+	bool all_digits = true;
+	for(const char *p = text; *p != '\0'; ++p) {
+		unsigned char c = (unsigned char)*p;
+		if(!isdigit(c)) {
+			all_digits = false;
+		}
+		if(!(isalnum(c) || c == '_' || c == '.' || c == '$')) {
 			return false;
 		}
 	}
-	return true;
+	return !all_digits;
 }
 
 static bool is_label(const char *text) {
 	if(text == NULL || text[0] == '\0' ||
-	   !(isalpha((unsigned char)text[0]) || text[0] == '_' ||
-		 text[0] == '.')) {
+	   text[0] == '#' || text[0] == '&' || text[0] == '*' ||
+	   strcmp(text, ":") == 0) {
 		return false;
 	}
-	for(const char *p = text + 1; *p != '\0'; ++p) {
-		if(!(isalnum((unsigned char)*p) || *p == '_' || *p == '.')) {
+	for(const char *p = text; *p != '\0'; ++p) {
+		unsigned char c = (unsigned char)*p;
+		if(!(isalnum(c) || c == '_' || c == '.' || c == '$' || c == '-')) {
 			return false;
 		}
 	}
@@ -205,12 +190,11 @@ static bool parse_int_token(const char *text, int *value) {
 	}
 	errno = 0;
 	char *end = NULL;
-	long parsed = strtol(text, &end, 10);
-	if(errno != 0 || end == text || *end != '\0' ||
-	   parsed < INT_MIN || parsed > INT_MAX) {
+	long long parsed = strtoll(text, &end, 10);
+	if(errno != 0 || end == text || *end != '\0') {
 		return false;
 	}
-	*value = (int)parsed;
+	*value = (int)(int32_t)(uint32_t)parsed;
 	return true;
 }
 
@@ -262,9 +246,6 @@ static bool parse_parameters(Trans *t, int cur_func, const char *name, int line)
 		return fail(t, line, "PARAM outside a function");
 	}
 	RawFunction *fn = &dq_at(t->raw_funcs, (size_t)cur_func);
-	if(dq_len(fn->insts) != 0) {
-		return fail(t, line, "PARAM after function body instructions");
-	}
 	for(size_t i = 0; i < dq_len(fn->params); ++i) {
 		if(strcmp(dq_at(fn->params, i), name) == 0) {
 			return fail(t, line, "duplicate parameter '%s'", name);
@@ -284,7 +265,7 @@ static bool parse_mmc_lines(Trans *t, FILE *in) {
 	while((length = getline(&line, &capacity, in)) >= 0) {
 		(void)length;
 		++line_number;
-		char *tokens[8];
+		char *tokens[16];
 		size_t count = 0;
 		char *p = line;
 		while(*p != '\0') {
@@ -310,24 +291,33 @@ static bool parse_mmc_lines(Trans *t, FILE *in) {
 
 		if(strcmp(head, "FUNCTION") == 0 || strcmp(head, "LABEL") == 0) {
 			bool is_function = strcmp(head, "FUNCTION") == 0;
-			if(count != 3 || strcmp(tokens[2], ":") != 0) {
+			char *name_tok = NULL;
+			if(count == 3 && strcmp(tokens[2], ":") == 0) {
+				name_tok = tokens[1];
+			} else if(count == 2) {
+				size_t len = strlen(tokens[1]);
+				if(len > 1 && tokens[1][len - 1] == ':') {
+					tokens[1][len - 1] = '\0';
+					name_tok = tokens[1];
+				}
+			}
+			if(name_tok == NULL) {
 				free(line);
 				return fail(t, line_number, "expected '%s name :'", head);
 			}
-			const char *name = tokens[1];
-			if(is_function ? !is_name(name) : !is_label(name)) {
+			if(is_function ? !is_name(name_tok) : !is_label(name_tok)) {
 				free(line);
-				return fail(t, line_number, "invalid %s name '%s'", is_function ? "function" : "label", name);
+				return fail(t, line_number, "invalid %s name '%s'", is_function ? "function" : "label", name_tok);
 			}
 			if(is_function) {
 				int new_index = (int)dq_len(t->raw_funcs);
-				if(!add_label_info(t, dup_string(t, name), line_number)) {
+				if(!add_label_info(t, dup_string(t, name_tok), line_number)) {
 					free(line);
 					return false;
 				}
 				RawFunction fn;
 				memset(&fn, 0, sizeof fn);
-				fn.name = dup_string(t, name);
+				fn.name = dup_string(t, name_tok);
 				fn.line = line_number;
 				dq_push_back_handle(t->raw_funcs, fn);
 				cur_func = new_index;
@@ -336,7 +326,7 @@ static bool parse_mmc_lines(Trans *t, FILE *in) {
 					free(line);
 					return fail(t, line_number, "LABEL outside a function");
 				}
-				if(!add_label_info(t, dup_string(t, name), line_number)) {
+				if(!add_label_info(t, dup_string(t, name_tok), line_number)) {
 					free(line);
 					return false;
 				}
@@ -344,7 +334,7 @@ static bool parse_mmc_lines(Trans *t, FILE *in) {
 				memset(&inst, 0, sizeof inst);
 				inst.op = RAW_LABEL;
 				inst.line = line_number;
-				inst.label = dup_string(t, name);
+				inst.label = dup_string(t, name_tok);
 				RawFunction *fn = &dq_at(t->raw_funcs, (size_t)cur_func);
 				dq_push_back_handle(fn->insts, inst);
 			}
@@ -387,6 +377,10 @@ static bool parse_mmc_lines(Trans *t, FILE *in) {
 			}
 			inst.op = RAW_READ;
 			inst.name = dup_string(t, tokens[1]);
+		} else if(strcmp(head, "RETURN") == 0 && count == 1) {
+			inst.op = RAW_RETURN;
+			inst.a.kind = OP_CONST;
+			inst.a.value = 0;
 		} else if(strcmp(head, "WRITE") == 0 ||
 				  strcmp(head, "ARG") == 0 ||
 				  strcmp(head, "RETURN") == 0) {
@@ -407,8 +401,10 @@ static bool parse_mmc_lines(Trans *t, FILE *in) {
 				free(line);
 				return fail(t, line_number, "expected 'DEC name size'");
 			}
+			const char *size_tok =
+				tokens[2][0] == '#' ? tokens[2] + 1 : tokens[2];
 			int size = 0;
-			if(!parse_int_token(tokens[2], &size) || size < 0 ||
+			if(!parse_int_token(size_tok, &size) || size < 0 ||
 			   size % 4 != 0) {
 				free(line);
 				return fail(t, line_number, "DEC size must be a non-negative multiple of 4");
@@ -416,6 +412,14 @@ static bool parse_mmc_lines(Trans *t, FILE *in) {
 			inst.op = RAW_DEC;
 			inst.name = dup_string(t, tokens[1]);
 			inst.dec_size = size;
+		} else if(strcmp(head, "CALL") == 0) {
+			if(count != 2 || !is_name(tokens[1])) {
+				free(line);
+				return fail(t, line_number, "expected 'CALL callee'");
+			}
+			inst.op = RAW_CALL;
+			inst.name = NULL;
+			inst.callee = dup_string(t, tokens[1]);
 		} else if(strcmp(head, "IF") == 0) {
 			if(count != 6 || strcmp(tokens[4], "GOTO") != 0 ||
 			   (strcmp(tokens[2], "==") != 0 &&
@@ -465,10 +469,6 @@ static bool parse_mmc_lines(Trans *t, FILE *in) {
 					free(line);
 					return fail(t, line_number, "invalid callee '%s'", tokens[3]);
 				}
-				if(inst.lhs_deref) {
-					free(line);
-					return fail(t, line_number, "CALL result must be a variable");
-				}
 				inst.op = RAW_CALL;
 				inst.callee = dup_string(t, tokens[3]);
 			} else if(rhs_count == 1) {
@@ -517,47 +517,7 @@ static bool build_func_infos(Trans *t) {
 	return true;
 }
 
-static bool resolve_call_args(Trans *t) {
-	dq_foreach(t->funcs, i) {
-		FuncInfo *fi = dq_at(t->funcs, i);
-		DEQUE_T(Operand) pending = NULL;
-		dq_foreach(fi->raw->insts, j) {
-			RawInst *inst = &dq_at(fi->raw->insts, j);
-			if(inst->op == RAW_ARG) {
-				dq_push_back_handle(pending, inst->a);
-				continue;
-			}
-			if(inst->op != RAW_CALL) {
-				continue;
-			}
-			FuncInfo *callee = strmap_get(t->func_by_name, inst->callee);
-			if(callee == NULL) {
-				dq_free_handle(pending);
-				return fail(t, inst->line, "undefined function '%s'", inst->callee);
-			}
-			size_t wanted = dq_len(callee->raw->params);
-			if(dq_len(pending) < wanted) {
-				dq_free_handle(pending);
-				return fail(t, inst->line, "not enough ARG instructions for call to '%s'", inst->callee);
-			}
-			for(size_t k = 0; k < wanted; ++k) {
-				Operand arg = dq_at(pending, dq_len(pending) - 1 - k);
-				dq_push_back_handle(inst->args, arg);
-			}
-			for(size_t k = 0; k < wanted; ++k) {
-				(void)dq_pop_back(pending);
-			}
-		}
-		if(!dq_empty(pending)) {
-			dq_free_handle(pending);
-			return fail(t, fi->raw->line, "ARG without a matching CALL");
-		}
-		dq_free_handle(pending);
-	}
-	return true;
-}
-
-static NameUse *note_name(Trans *t, const char *name, int func_index, int line) {
+static NameUse *note_name(Trans *t, const char *name, int func_index) {
 	if(name == NULL) {
 		return NULL;
 	}
@@ -567,10 +527,7 @@ static NameUse *note_name(Trans *t, const char *name, int func_index, int line) 
 		use = cir_alloc(t->module, sizeof *use);
 		use->name = name;
 		use->first_func = func_index;
-		use->line = line;
-		use->param_func = -1;
-		use->dec_line = line;
-		use->param_line = line;
+		use->dec_func = -1;
 		strmap_put_handle(t->uses, name, use);
 		return use;
 	}
@@ -580,10 +537,14 @@ static NameUse *note_name(Trans *t, const char *name, int func_index, int line) 
 	return use;
 }
 
-static void note_operand_use(Trans *t, const Operand *op, int func_index,
-							 int line) {
-	if(op->kind != OP_CONST) {
-		note_name(t, op->name, func_index, line);
+static void note_read_operand(Trans *t, const Operand *op, int func_index,
+							  bool is_main, STRMAP_T(int) *written) {
+	if(op->kind == OP_CONST) {
+		return;
+	}
+	NameUse *use = note_name(t, op->name, func_index);
+	if(!is_main && use != NULL && !strmap_has(*written, op->name)) {
+		use->read_before_write_non_main = true;
 	}
 }
 
@@ -591,54 +552,69 @@ static bool scan_uses(Trans *t) {
 	dq_foreach(t->funcs, i) {
 		FuncInfo *fi = dq_at(t->funcs, i);
 		int func_index = fi->index;
+		bool is_main = strcmp(fi->raw->name, "main") == 0;
+		STRMAP_T(int) written = NULL;
+
 		dq_foreach(fi->raw->params, p) {
 			const char *name = dq_at(fi->raw->params, p);
-			NameUse *use = note_name(t, name, func_index, fi->raw->line);
-			if(use->has_param && use->param_func != func_index) {
-				return fail(t, fi->raw->line, "parameter '%s' is reused in another function", name);
-			}
+			NameUse *use = note_name(t, name, func_index);
 			use->has_param = true;
-			use->param_func = func_index;
-			use->param_line = fi->raw->line;
+			strmap_put_handle(written, name, (void *)1);
 		}
 		dq_foreach(fi->raw->insts, j) {
 			RawInst *inst = &dq_at(fi->raw->insts, j);
 			switch(inst->op) {
 			case RAW_DEC: {
-				NameUse *use = note_name(t, inst->name, func_index, inst->line);
-				if(use->has_dec && use->dec_size != (unsigned)inst->dec_size) {
-					return fail(t, inst->line, "conflicting DEC size for '%s'", inst->name);
-				}
-				if(!use->has_dec) {
-					use->has_dec = true;
+				NameUse *use = note_name(t, inst->name, func_index);
+				if(use->dec_func != func_index) {
+					use->dec_count++;
+					use->dec_func = func_index;
 					use->dec_size = (unsigned)inst->dec_size;
-					use->dec_line = inst->line;
 				}
+				strmap_put_handle(written, inst->name, (void *)1);
 				break;
 			}
 			case RAW_READ:
-				note_name(t, inst->name, func_index, inst->line);
+				note_name(t, inst->name, func_index);
+				strmap_put_handle(written, inst->name, (void *)1);
 				break;
 			case RAW_WRITE:
 			case RAW_RETURN:
 			case RAW_ARG:
-				note_operand_use(t, &inst->a, func_index, inst->line);
+				note_read_operand(t, &inst->a, func_index, is_main, &written);
 				break;
 			case RAW_IF:
-				note_operand_use(t, &inst->a, func_index, inst->line);
-				note_operand_use(t, &inst->b, func_index, inst->line);
+				note_read_operand(t, &inst->a, func_index, is_main, &written);
+				note_read_operand(t, &inst->b, func_index, is_main, &written);
 				break;
 			case RAW_ASSIGN:
-				note_name(t, inst->name, func_index, inst->line);
-				note_operand_use(t, &inst->a, func_index, inst->line);
+				note_read_operand(t, &inst->a, func_index, is_main, &written);
 				if(inst->has_bin) {
-					note_operand_use(t, &inst->b, func_index, inst->line);
+					note_read_operand(t, &inst->b, func_index, is_main, &written);
+				}
+				if(inst->lhs_deref) {
+					NameUse *use = note_name(t, inst->name, func_index);
+					if(!is_main && use != NULL &&
+					   !strmap_has(written, inst->name)) {
+						use->read_before_write_non_main = true;
+					}
+				} else {
+					note_name(t, inst->name, func_index);
+					strmap_put_handle(written, inst->name, (void *)1);
 				}
 				break;
 			case RAW_CALL:
-				note_name(t, inst->name, func_index, inst->line);
-				dq_foreach(inst->args, k) {
-					note_operand_use(t, &dq_at(inst->args, k), func_index, inst->line);
+				if(inst->name != NULL) {
+					if(inst->lhs_deref) {
+						NameUse *use = note_name(t, inst->name, func_index);
+						if(!is_main && use != NULL &&
+						   !strmap_has(written, inst->name)) {
+							use->read_before_write_non_main = true;
+						}
+					} else {
+						note_name(t, inst->name, func_index);
+						strmap_put_handle(written, inst->name, (void *)1);
+					}
 				}
 				break;
 			case RAW_LABEL:
@@ -646,6 +622,7 @@ static bool scan_uses(Trans *t) {
 				break;
 			}
 		}
+		strmap_free_handle(written);
 	}
 	return true;
 }
@@ -656,29 +633,23 @@ static Sym *create_sym(Trans *t, const char *name, bool is_global,
 	sym->name = name;
 	sym->is_global = is_global;
 	sym->func_index = func_index;
-	sym->kind = SYM_UNKNOWN;
 	return sym;
 }
 
 static bool setup_globals(Trans *t) {
 	strmap_foreach(t->uses, entry) {
 		NameUse *use = entry->value;
-		if(!use->shared) {
+		if(!use->shared || use->has_param || use->dec_count > 1 ||
+		   !use->read_before_write_non_main) {
 			continue;
 		}
-		if(use->has_param) {
-			return fail(t, use->param_line, "parameter '%s' is also used outside its function", use->name);
-		}
-		if(use->has_dec && use->dec_size == 0) {
-			return fail(t, use->dec_line, "zero-size global '%s'", use->name);
+		if(strmap_has(t->labels_global, use->name)) {
+			continue;
 		}
 		Sym *sym = create_sym(t, use->name, true, -1);
-		if(use->has_dec) {
-			sym->kind = SYM_AGG;
+		if(use->dec_count == 1) {
 			sym->is_agg = true;
-			sym->dec_size = use->dec_size;
-		} else {
-			sym->kind = SYM_INT;
+			sym->dec_size = use->dec_size > 0 ? use->dec_size : 4u;
 		}
 		strmap_put_handle(t->globals, sym->name, sym);
 	}
@@ -709,12 +680,6 @@ static bool setup_locals(Trans *t) {
 		dq_foreach(fi->raw->params, p) {
 			const char *name = dq_at(fi->raw->params, p);
 			Sym *sym = get_or_create_sym(t, fi, name);
-			if(sym->is_global) {
-				return fail(t, fi->raw->line, "parameter '%s' collides with a global", name);
-			}
-			if(sym->is_param || sym->is_agg) {
-				return fail(t, fi->raw->line, "conflicting declaration for '%s'", name);
-			}
 			sym->is_param = true;
 			dq_push_back_handle(fi->params, sym);
 		}
@@ -723,18 +688,15 @@ static bool setup_locals(Trans *t) {
 			switch(inst->op) {
 			case RAW_DEC: {
 				Sym *sym = get_or_create_sym(t, fi, inst->name);
-				if(sym->is_global) {
-					break;
+				if(!sym->is_global) {
+					sym->is_agg = true;
+					unsigned sz = inst->dec_size > 0
+									  ? (unsigned)inst->dec_size
+									  : 4u;
+					if(sz > sym->dec_size) {
+						sym->dec_size = sz;
+					}
 				}
-				if(sym->is_param) {
-					return fail(t, inst->line, "parameter '%s' cannot also be DEC", inst->name);
-				}
-				if(sym->is_agg && sym->dec_size != (unsigned)inst->dec_size) {
-					return fail(t, inst->line, "conflicting DEC size for '%s'", inst->name);
-				}
-				sym->is_agg = true;
-				sym->kind = SYM_AGG;
-				sym->dec_size = (unsigned)inst->dec_size;
 				break;
 			}
 			case RAW_READ:
@@ -765,12 +727,8 @@ static bool setup_locals(Trans *t) {
 				}
 				break;
 			case RAW_CALL:
-				get_or_create_sym(t, fi, inst->name);
-				dq_foreach(inst->args, k) {
-					Operand *arg = &dq_at(inst->args, k);
-					if(arg->kind != OP_CONST) {
-						get_or_create_sym(t, fi, arg->name);
-					}
+				if(inst->name != NULL) {
+					get_or_create_sym(t, fi, inst->name);
 				}
 				break;
 			case RAW_LABEL:
@@ -780,394 +738,6 @@ static bool setup_locals(Trans *t) {
 		}
 	}
 	return true;
-}
-
-typedef struct ValKind {
-	bool known;
-	SymKind kind;
-	Sym *sym;
-} ValKind;
-
-static const char *kind_text(SymKind kind) {
-	switch(kind) {
-	case SYM_UNKNOWN:
-		return "unknown";
-	case SYM_INT:
-		return "integer";
-	case SYM_PTR:
-		return "pointer";
-	case SYM_AGG:
-		return "aggregate";
-	}
-	return "unknown";
-}
-
-static bool require_sym_kind(Trans *t, Sym *sym, SymKind kind, int line,
-							 bool *changed) {
-	if(sym == NULL) {
-		return fail(t, line, "missing symbol");
-	}
-	if(sym->kind == SYM_UNKNOWN) {
-		sym->kind = kind;
-		*changed = true;
-		return true;
-	}
-	if(sym->kind == kind) {
-		return true;
-	}
-	return fail(t, line, "'%s' has conflicting types (%s vs %s)", sym->name, kind_text(sym->kind), kind_text(kind));
-}
-
-static ValKind operand_kind(Trans *t, FuncInfo *fi, const Operand *op,
-							int line, bool *changed) {
-	ValKind result = {0};
-	switch(op->kind) {
-	case OP_CONST:
-		result.known = true;
-		result.kind = SYM_INT;
-		return result;
-	case OP_ADDR: {
-		Sym *sym = find_sym(t, fi, op->name);
-		if(sym == NULL) {
-			fail(t, line, "undefined variable '%s'", op->name);
-			return result;
-		}
-		result.known = true;
-		result.kind = SYM_PTR;
-		result.sym = sym;
-		return result;
-	}
-	case OP_DEREF: {
-		Sym *sym = find_sym(t, fi, op->name);
-		if(sym == NULL) {
-			fail(t, line, "undefined variable '%s'", op->name);
-			return result;
-		}
-		if(!require_sym_kind(t, sym, SYM_PTR, line, changed)) {
-			return result;
-		}
-		if(sym->is_agg) {
-			fail(t, line, "dereference of aggregate '%s'", sym->name);
-			return result;
-		}
-		result.known = true;
-		result.kind = SYM_INT;
-		return result;
-	}
-	case OP_NAME: {
-		Sym *sym = find_sym(t, fi, op->name);
-		if(sym == NULL) {
-			fail(t, line, "undefined variable '%s'", op->name);
-			return result;
-		}
-		if(sym->kind == SYM_UNKNOWN) {
-			result.known = false;
-			result.sym = sym;
-			return result;
-		}
-		result.sym = sym;
-		result.known = true;
-		result.kind = sym->kind == SYM_AGG ? SYM_INT : sym->kind;
-		return result;
-	}
-	}
-	return result;
-}
-
-static bool require_int_operand(Trans *t, FuncInfo *fi, const Operand *op,
-								int line, bool *changed) {
-	ValKind value = operand_kind(t, fi, op, line, changed);
-	if(!t->ok) {
-		return false;
-	}
-	if(value.known) {
-		if(value.kind != SYM_INT) {
-			return fail(t, line, "expected an integer operand");
-		}
-		return true;
-	}
-	if(value.sym == NULL) {
-		return fail(t, line, "expected an integer operand");
-	}
-	return require_sym_kind(t, value.sym, SYM_INT, line, changed);
-}
-
-static bool set_value_target(Trans *t, Sym *target, SymKind kind, int line,
-							 bool *changed) {
-	if(target->is_agg) {
-		if(kind == SYM_INT) {
-			return true;
-		}
-		return fail(t, line, "cannot store a %s in aggregate '%s'", kind_text(kind), target->name);
-	}
-	if(target->kind == SYM_UNKNOWN) {
-		target->kind = kind;
-		*changed = true;
-		return true;
-	}
-	if(target->kind == kind) {
-		return true;
-	}
-	return fail(t, line, "conflicting types for '%s'", target->name);
-}
-
-static bool infer_plus(Trans *t, FuncInfo *fi, Sym *target, RawInst *inst,
-					   bool *changed) {
-	ValKind left = operand_kind(t, fi, &inst->a, inst->line, changed);
-	if(!t->ok) {
-		return false;
-	}
-	ValKind right = operand_kind(t, fi, &inst->b, inst->line, changed);
-	if(!t->ok) {
-		return false;
-	}
-	bool left_ptr = left.known && left.kind == SYM_PTR;
-	bool right_ptr = right.known && right.kind == SYM_PTR;
-	if(left_ptr && right_ptr) {
-		return fail(t, inst->line, "cannot add two pointers");
-	}
-	if(left_ptr) {
-		if(!require_int_operand(t, fi, &inst->b, inst->line, changed)) {
-			return false;
-		}
-		return set_value_target(t, target, SYM_PTR, inst->line, changed);
-	}
-	if(right_ptr) {
-		if(!require_int_operand(t, fi, &inst->a, inst->line, changed)) {
-			return false;
-		}
-		return set_value_target(t, target, SYM_PTR, inst->line, changed);
-	}
-	bool left_int = left.known && left.kind == SYM_INT;
-	bool right_int = right.known && right.kind == SYM_INT;
-	if(left_int && right_int) {
-		return set_value_target(t, target, SYM_INT, inst->line, changed);
-	}
-	if(target->kind == SYM_PTR) {
-		if(left_int && !right.known && right.sym != NULL) {
-			return require_sym_kind(t, right.sym, SYM_PTR, inst->line, changed);
-		}
-		if(right_int && !left.known && left.sym != NULL) {
-			return require_sym_kind(t, left.sym, SYM_PTR, inst->line, changed);
-		}
-		if(left.known && right.known) {
-			return fail(t, inst->line, "pointer result without a pointer operand");
-		}
-	}
-	return true;
-}
-
-static bool infer_assignment(Trans *t, FuncInfo *fi, RawInst *inst,
-							 bool *changed) {
-	Sym *target = find_sym(t, fi, inst->name);
-	if(target == NULL) {
-		return fail(t, inst->line, "undefined variable '%s'", inst->name);
-	}
-	if(inst->lhs_deref) {
-		if(!require_sym_kind(t, target, SYM_PTR, inst->line, changed)) {
-			return false;
-		}
-		if(target->is_agg) {
-			return fail(t, inst->line, "dereference of aggregate '%s'", target->name);
-		}
-		if(inst->has_bin) {
-			if(!require_int_operand(t, fi, &inst->a, inst->line, changed) ||
-			   !require_int_operand(t, fi, &inst->b, inst->line, changed)) {
-				return false;
-			}
-			return true;
-		}
-		return require_int_operand(t, fi, &inst->a, inst->line, changed);
-	}
-	if(inst->has_bin) {
-		if(inst->bin_op == '+') {
-			return infer_plus(t, fi, target, inst, changed);
-		}
-		if(!require_int_operand(t, fi, &inst->a, inst->line, changed) ||
-		   !require_int_operand(t, fi, &inst->b, inst->line, changed)) {
-			return false;
-		}
-		return set_value_target(t, target, SYM_INT, inst->line, changed);
-	}
-	if(target->is_agg) {
-		return require_int_operand(t, fi, &inst->a, inst->line, changed);
-	}
-	ValKind rhs = operand_kind(t, fi, &inst->a, inst->line, changed);
-	if(!t->ok) {
-		return false;
-	}
-	if(rhs.known) {
-		if(rhs.kind == SYM_AGG) {
-			return fail(t, inst->line, "unexpected aggregate operand");
-		}
-		return set_value_target(t, target, rhs.kind, inst->line, changed);
-	}
-	if(target->kind == SYM_INT || target->kind == SYM_PTR) {
-		if(rhs.sym == NULL) {
-			return fail(t, inst->line, "missing source symbol");
-		}
-		return require_sym_kind(t, rhs.sym, target->kind, inst->line, changed);
-	}
-	return true;
-}
-
-static bool infer_call(Trans *t, FuncInfo *fi, RawInst *inst,
-					   bool *changed) {
-	Sym *target = find_sym(t, fi, inst->name);
-	if(target == NULL) {
-		return fail(t, inst->line, "undefined variable '%s'", inst->name);
-	}
-	if(!set_value_target(t, target, SYM_INT, inst->line, changed)) {
-		return false;
-	}
-	FuncInfo *callee = strmap_get(t->func_by_name, inst->callee);
-	if(callee == NULL) {
-		return fail(t, inst->line, "undefined function '%s'", inst->callee);
-	}
-	if(dq_len(inst->args) != dq_len(callee->params)) {
-		return fail(t, inst->line, "call arity mismatch for '%s'", inst->callee);
-	}
-	dq_foreach(inst->args, k) {
-		Operand *arg = &dq_at(inst->args, k);
-		Sym *param = dq_at(callee->params, k);
-		ValKind value = operand_kind(t, fi, arg, inst->line, changed);
-		if(!t->ok) {
-			return false;
-		}
-		if(param->kind == SYM_UNKNOWN) {
-			if(value.known) {
-				if(value.kind == SYM_AGG) {
-					return fail(t, inst->line, "unexpected aggregate call argument");
-				}
-				if(!require_sym_kind(t, param, value.kind, inst->line, changed)) {
-					return false;
-				}
-			}
-			continue;
-		}
-		if(value.known) {
-			if(value.kind != param->kind) {
-				return fail(t, inst->line, "argument type mismatch for call to '%s'", inst->callee);
-			}
-		} else if(value.sym != NULL) {
-			if(!require_sym_kind(t, value.sym, param->kind, inst->line, changed)) {
-				return false;
-			}
-		}
-	}
-	return true;
-}
-
-static bool infer_types(Trans *t) {
-	bool defaults_done = false;
-	for(;;) {
-		bool changed = false;
-		dq_foreach(t->funcs, i) {
-			FuncInfo *fi = dq_at(t->funcs, i);
-			dq_foreach(fi->raw->insts, j) {
-				RawInst *inst = &dq_at(fi->raw->insts, j);
-				switch(inst->op) {
-				case RAW_READ: {
-					Sym *sym = find_sym(t, fi, inst->name);
-					if(sym == NULL) {
-						return fail(t, inst->line, "undefined variable '%s'", inst->name);
-					}
-					if(sym->kind == SYM_PTR) {
-						return fail(t, inst->line, "READ target '%s' is a pointer", sym->name);
-					}
-					if(!sym->is_agg && sym->kind == SYM_UNKNOWN) {
-						sym->kind = SYM_INT;
-						changed = true;
-					}
-					break;
-				}
-				case RAW_WRITE:
-				case RAW_RETURN:
-					if(!require_int_operand(t, fi, &inst->a, inst->line, &changed)) {
-						return false;
-					}
-					break;
-				case RAW_IF:
-					if(!require_int_operand(t, fi, &inst->a, inst->line, &changed) ||
-					   !require_int_operand(t, fi, &inst->b, inst->line, &changed)) {
-						return false;
-					}
-					break;
-				case RAW_ASSIGN:
-					if(!infer_assignment(t, fi, inst, &changed)) {
-						return false;
-					}
-					break;
-				case RAW_CALL:
-					if(!infer_call(t, fi, inst, &changed)) {
-						return false;
-					}
-					break;
-				case RAW_LABEL:
-				case RAW_GOTO:
-				case RAW_DEC:
-				case RAW_ARG:
-					break;
-				}
-				if(!t->ok) {
-					return false;
-				}
-			}
-		}
-		if(changed) {
-			continue;
-		}
-		if(!defaults_done) {
-			defaults_done = true;
-			bool set_any = false;
-			dq_foreach(t->funcs, i) {
-				FuncInfo *fi = dq_at(t->funcs, i);
-				strmap_foreach(fi->syms, entry) {
-					Sym *sym = entry->value;
-					if(sym->kind == SYM_UNKNOWN) {
-						sym->kind = SYM_INT;
-						set_any = true;
-					}
-				}
-			}
-			if(set_any) {
-				continue;
-			}
-		}
-		break;
-	}
-	return true;
-}
-
-static unsigned compute_param_words(Trans *t) {
-	unsigned long long bytes = 0;
-	dq_foreach(t->funcs, i) {
-		FuncInfo *fi = dq_at(t->funcs, i);
-		dq_foreach(fi->raw->insts, j) {
-			RawInst *inst = &dq_at(fi->raw->insts, j);
-			if(inst->op == RAW_DEC && inst->dec_size > 0) {
-				bytes += (unsigned long long)inst->dec_size;
-			}
-			if(inst->op == RAW_ASSIGN && inst->has_bin &&
-			   inst->bin_op == '+') {
-				if(inst->a.kind == OP_CONST && inst->a.value > 0) {
-					bytes += (unsigned long long)inst->a.value;
-				}
-				if(inst->b.kind == OP_CONST && inst->b.value > 0) {
-					bytes += (unsigned long long)inst->b.value;
-				}
-			}
-		}
-	}
-	const unsigned long long max_bytes = 64ULL * 1024 * 1024;
-	if(bytes > max_bytes) {
-		bytes = max_bytes;
-	}
-	unsigned words = (unsigned)((bytes + 3) / 4);
-	if(words == 0) {
-		words = 1;
-	}
-	return words;
 }
 
 static const char *new_temp_name(Trans *t) {
@@ -1183,8 +753,31 @@ static const char *new_temp_name(Trans *t) {
 
 static const char *new_block_name(Trans *t) {
 	for(;;) {
-		const char *name = cir_format(t->module, ".cir%u", ++t->next_block);
-		if(!strmap_has(t->labels_global, name)) {
+		const char *name = cir_format(t->module, "cir_L%u", ++t->next_block);
+		if(!strmap_has(t->labels_global, name) &&
+		   !strmap_has(t->used_names, name)) {
+			strmap_put_handle(t->labels_global, name, (void *)1);
+			return name;
+		}
+	}
+}
+
+static const char *new_local_name(Trans *t, FuncInfo *fi, const char *base,
+								  bool force_unique) {
+	if(!force_unique) {
+		NameUse *use = strmap_get(t->uses, base);
+		if(use == NULL || !use->shared) {
+			return base;
+		}
+	}
+	for(unsigned suffix = 0;; ++suffix) {
+		const char *name =
+			suffix == 0
+				? cir_format(t->module, "cir_f%d_%s", fi->index, base)
+				: cir_format(t->module, "cir_f%d_%s_%u", fi->index, base, suffix);
+		if(!strmap_has(t->used_names, name) &&
+		   !strmap_has(t->labels_global, name)) {
+			strmap_put_handle(t->used_names, name, (void *)1);
 			return name;
 		}
 	}
@@ -1194,10 +787,6 @@ static CirValue *new_temp(Trans *t, Type *type) {
 	return cir_value_new(t->module, CIR_VAL_TEMP, new_temp_name(t), type, NULL);
 }
 
-static CirValue *new_addr(Trans *t, Type *pointee) {
-	return cir_value_new(t->module, CIR_VAL_ADDR, new_temp_name(t), type_ptr(t->module->types), pointee);
-}
-
 static CirValue *new_const_int(Trans *t, int value) {
 	CirValue *constant = cir_value_new(
 		t->module, CIR_VAL_CONST, cir_format(t->module, "#%d", value), type_int(t->module->types), NULL);
@@ -1205,8 +794,7 @@ static CirValue *new_const_int(Trans *t, int value) {
 	return constant;
 }
 
-static void append_inst(Trans *t, CirBlock *block, CirInst *inst) {
-	(void)t;
+static void append_inst(CirBlock *block, CirInst *inst) {
 	dq_push_back_handle(block->insts, inst);
 }
 
@@ -1218,75 +806,12 @@ static bool block_terminated(const CirBlock *block) {
 	return op == CIR_BR || op == CIR_CONDBR || op == CIR_RET;
 }
 
-static bool prune_unreachable_blocks(CirModule *module,
-									 CirFunction *function,
-									 const CirBlock *required) {
-	bool *reachable = calloc((size_t)module->next_block + 1, sizeof *reachable);
-	if(reachable == NULL) {
-		abort();
-	}
-	DEQUE_T(CirBlock *) work = NULL;
-	if(function->entry != NULL) {
-		reachable[function->entry->id] = true;
-		dq_push_back_handle(work, function->entry);
-	}
-	while(!dq_empty(work)) {
-		CirBlock *block = dq_pop_back(work);
-		if(dq_empty(block->insts)) {
-			continue;
-		}
-		CirInst *term = dq_back(block->insts);
-		CirBlock *successors[2] = {NULL, NULL};
-		if(term->op == CIR_BR) {
-			successors[0] = term->true_block;
-		} else if(term->op == CIR_CONDBR) {
-			successors[0] = term->true_block;
-			successors[1] = term->false_block;
-		}
-		for(size_t i = 0; i < 2; ++i) {
-			CirBlock *successor = successors[i];
-			if(successor == NULL || successor->id > module->next_block ||
-			   reachable[successor->id]) {
-				continue;
-			}
-			reachable[successor->id] = true;
-			dq_push_back_handle(work, successor);
-		}
-	}
-	bool required_reachable =
-		required != NULL && required->id <= module->next_block &&
-		reachable[required->id];
-	if(!required_reachable) {
-		DEQUE_T(CirBlock *) kept = NULL;
-		dq_foreach(function->blocks, i) {
-			CirBlock *block = dq_at(function->blocks, i);
-			if(reachable[block->id]) {
-				dq_push_back_handle(kept, block);
-				continue;
-			}
-			dq_foreach(block->insts, j) {
-				CirInst *inst = dq_at(block->insts, j);
-				if(inst->op == CIR_CALL) {
-					dq_free_handle(inst->args);
-				} else if(inst->op == CIR_PHI) {
-					dq_free_handle(inst->phi.values);
-					dq_free_handle(inst->phi.blocks);
-				}
-			}
-			dq_free_handle(block->insts);
-		}
-		dq_free_handle(function->blocks);
-		function->blocks = kept;
-	}
-	dq_free_handle(work);
-	free(reachable);
-	return required_reachable;
-}
-
 static CirBlock *make_entry_block(Trans *t, FuncInfo *fi) {
 	for(;;) {
-		const char *name = cir_format(t->module, ".entry%u", ++t->next_block);
-		if(!strmap_has(t->labels_global, name)) {
+		const char *name = cir_format(t->module, "cir_entry%u", ++t->next_block);
+		if(!strmap_has(t->labels_global, name) &&
+		   !strmap_has(t->used_names, name)) {
+			strmap_put_handle(t->labels_global, name, (void *)1);
 			return cir_block_new(t->module, fi->cir, name);
 		}
 	}
@@ -1295,7 +820,7 @@ static CirBlock *make_entry_block(Trans *t, FuncInfo *fi) {
 static CirInst *emit_br(Trans *t, CirBlock *block, CirBlock *target) {
 	CirInst *inst = cir_inst_new(t->module, CIR_BR);
 	inst->true_block = target;
-	append_inst(t, block, inst);
+	append_inst(block, inst);
 	return inst;
 }
 
@@ -1308,8 +833,14 @@ static CirInst *emit_condbr(Trans *t, CirBlock *block, CirCmp cmp,
 	inst->b = b;
 	inst->true_block = if_true;
 	inst->false_block = if_false;
-	append_inst(t, block, inst);
+	append_inst(block, inst);
 	return inst;
+}
+
+static void emit_ret(Trans *t, CirBlock *block, CirValue *value) {
+	CirInst *ret = cir_inst_new(t->module, CIR_RET);
+	ret->a = value;
+	append_inst(block, ret);
 }
 
 static bool parse_cmp(const char *text, CirCmp *out) {
@@ -1350,384 +881,84 @@ static bool parse_bin(char text, CirBinOp *out) {
 	}
 }
 
-static CirValue *emit_load_scalar(Trans *t, CirBlock *cur, CirValue *address,
-								  int line) {
-	if(address == NULL || address->pointee != type_int(t->module->types)) {
-		fail(t, line, "load through a non-integer address");
-		return NULL;
-	}
+static CirValue *emit_load_int(Trans *t, CirBlock *cur, CirValue *address) {
 	CirValue *result = new_temp(t, type_int(t->module->types));
 	CirInst *inst = cir_inst_new(t->module, CIR_LOAD);
 	inst->result = result;
 	inst->a = address;
 	inst->type = type_int(t->module->types);
-	append_inst(t, cur, inst);
+	append_inst(cur, inst);
 	return result;
 }
 
-static void emit_store(Trans *t, CirBlock *cur, CirValue *address,
-					   CirValue *value, int line) {
-	if(address == NULL || value == NULL ||
-	   address->pointee != type_int(t->module->types) ||
-	   value->type != type_int(t->module->types)) {
-		fail(t, line, "store through a non-integer address");
-		return;
-	}
+static void emit_store_int(Trans *t, CirBlock *cur, CirValue *address,
+						   CirValue *value) {
 	CirInst *inst = cir_inst_new(t->module, CIR_STORE);
 	inst->a = address;
 	inst->b = value;
 	inst->type = type_int(t->module->types);
-	append_inst(t, cur, inst);
+	append_inst(cur, inst);
 }
 
-static PtrExpr *new_ptr_expr(Trans *t, CirValue *base, CirValue *index,
-							 int offset) {
-	PtrExpr *expr = cir_alloc(t->module, sizeof *expr);
-	expr->base = base;
-	expr->index = index;
-	expr->offset = offset;
-	return expr;
-}
-
-static CirValue *materialize_addr(Trans *t, CirBlock *cur, PtrExpr *expr,
-								  int line) {
-	if(expr == NULL || expr->base == NULL) {
-		fail(t, line, "missing pointer value");
-		return NULL;
-	}
-	Type *pointee = expr->base->pointee;
-	if(pointee == NULL) {
-		fail(t, line, "pointer has no pointee type");
-		return NULL;
-	}
-	if(pointee->kind == TY_INT) {
-		if(expr->index != NULL || expr->offset != 0) {
-			fail(t, line, "offset into scalar object");
-			return NULL;
-		}
-		return expr->base;
-	}
-	if(pointee->kind != TY_ARRAY ||
-	   pointee->elem != type_int(t->module->types)) {
-		fail(t, line, "unsupported pointer target type");
-		return NULL;
-	}
-	CirValue *result = new_addr(t, type_int(t->module->types));
-	CirInst *inst = cir_inst_new(t->module, CIR_GEP);
-	inst->result = result;
-	inst->a = expr->base;
-	inst->type = type_int(t->module->types);
-	if(expr->index == NULL) {
-		if(expr->offset >= 0) {
-			inst->b = NULL;
-			inst->offset = expr->offset;
-		} else {
-			if(expr->offset % 4 != 0) {
-				fail(t, line, "unaligned negative pointer offset");
-				return NULL;
-			}
-			inst->b = new_const_int(t, expr->offset / 4);
-			inst->offset = 0;
-		}
-	} else {
-		CirValue *index = expr->index;
-		if(expr->offset != 0) {
-			if(expr->offset % 4 != 0) {
-				fail(t, line, "unaligned pointer offset with index");
-				return NULL;
-			}
-			CirValue *sum = new_temp(t, type_int(t->module->types));
-			CirInst *add = cir_inst_new(t->module, CIR_BIN);
-			add->result = sum;
-			add->a = index;
-			add->b = new_const_int(t, expr->offset / 4);
-			add->bin = CIR_ADD;
-			add->type = type_int(t->module->types);
-			append_inst(t, cur, add);
-			index = sum;
-		}
-		inst->b = index;
-		inst->offset = 0;
-	}
-	append_inst(t, cur, inst);
-	return result;
-}
-
-static bool operand_is_pointer(Trans *t, FuncInfo *fi, const Operand *op) {
-	if(op->kind != OP_NAME) {
-		return false;
-	}
-	Sym *sym = find_sym(t, fi, op->name);
-	return sym != NULL && sym->kind == SYM_PTR;
-}
-
-static PtrExpr *ptr_from_operand(Trans *t, FuncInfo *fi, CirBlock *cur,
-								 const Operand *op, int line) {
-	if(op->kind == OP_ADDR) {
-		Sym *sym = find_sym(t, fi, op->name);
-		if(sym == NULL) {
-			fail(t, line, "undefined variable '%s'", op->name);
-			return NULL;
-		}
-		if(sym->kind == SYM_PTR) {
-			fail(t, line, "address of pointer variable '%s' is unsupported", op->name);
-			return NULL;
-		}
-		if(sym->storage == NULL) {
-			fail(t, line, "variable '%s' has no storage", op->name);
-			return NULL;
-		}
-		return new_ptr_expr(t, sym->storage, NULL, 0);
-	}
-	if(op->kind == OP_NAME) {
-		Sym *sym = find_sym(t, fi, op->name);
-		if(sym == NULL) {
-			fail(t, line, "undefined variable '%s'", op->name);
-			return NULL;
-		}
-		if(sym->kind != SYM_PTR || sym->ptr == NULL) {
-			fail(t, line, "'%s' is not a defined pointer value", op->name);
-			return NULL;
-		}
-		return new_ptr_expr(t, sym->ptr->base, sym->ptr->index, sym->ptr->offset);
-	}
-	(void)cur;
-	fail(t, line, "expected a pointer operand");
-	return NULL;
-}
-
-static CirValue *emit_scalar(Trans *t, FuncInfo *fi, CirBlock *cur,
-							 const Operand *op, int line) {
+static CirValue *emit_operand(Trans *t, FuncInfo *fi, CirBlock *cur,
+							  const Operand *op, int line) {
 	switch(op->kind) {
 	case OP_CONST:
 		return new_const_int(t, op->value);
-	case OP_DEREF: {
+	case OP_ADDR: {
 		Sym *sym = find_sym(t, fi, op->name);
-		if(sym == NULL || sym->kind != SYM_PTR || sym->ptr == NULL) {
-			fail(t, line, "undefined pointer '%s'", op->name);
-			return NULL;
-		}
-		CirValue *address = materialize_addr(t, cur, sym->ptr, line);
-		if(address == NULL) {
-			return NULL;
-		}
-		return emit_load_scalar(t, cur, address, line);
-	}
-	case OP_NAME: {
-		Sym *sym = find_sym(t, fi, op->name);
-		if(sym == NULL) {
+		if(sym == NULL || sym->storage == NULL) {
 			fail(t, line, "undefined variable '%s'", op->name);
 			return NULL;
 		}
-		if(sym->kind == SYM_PTR) {
-			fail(t, line, "pointer '%s' used as an integer", op->name);
-			return NULL;
-		}
-		if(sym->storage == NULL) {
-			fail(t, line, "variable '%s' has no storage", op->name);
-			return NULL;
-		}
-		if(sym->kind == SYM_AGG) {
-			PtrExpr *base = new_ptr_expr(t, sym->storage, NULL, 0);
-			CirValue *address = materialize_addr(t, cur, base, line);
-			if(address == NULL) {
-				return NULL;
-			}
-			return emit_load_scalar(t, cur, address, line);
-		}
-		return emit_load_scalar(t, cur, sym->storage, line);
+		return sym->storage;
 	}
-	case OP_ADDR:
-		fail(t, line, "address operand used as an integer");
-		return NULL;
+	case OP_NAME: {
+		Sym *sym = find_sym(t, fi, op->name);
+		if(sym == NULL || sym->storage == NULL) {
+			fail(t, line, "undefined variable '%s'", op->name);
+			return NULL;
+		}
+		return emit_load_int(t, cur, sym->storage);
+	}
+	case OP_DEREF: {
+		Sym *sym = find_sym(t, fi, op->name);
+		if(sym == NULL || sym->storage == NULL) {
+			fail(t, line, "undefined variable '%s'", op->name);
+			return NULL;
+		}
+		CirValue *addr = emit_load_int(t, cur, sym->storage);
+		return emit_load_int(t, cur, addr);
+	}
 	}
 	return NULL;
 }
 
-static void emit_scalar_target(Trans *t, FuncInfo *fi, CirBlock *cur,
-							   const char *name, bool deref, CirValue *value,
-							   int line) {
-	if(deref) {
-		Sym *sym = find_sym(t, fi, name);
-		if(sym == NULL || sym->kind != SYM_PTR || sym->ptr == NULL) {
-			fail(t, line, "undefined pointer '%s'", name);
-			return;
-		}
-		CirValue *address = materialize_addr(t, cur, sym->ptr, line);
-		if(address != NULL) {
-			emit_store(t, cur, address, value, line);
-		}
+static void emit_target(Trans *t, FuncInfo *fi, CirBlock *cur,
+						const char *name, bool deref, CirValue *value,
+						int line) {
+	if(name == NULL) {
 		return;
 	}
 	Sym *sym = find_sym(t, fi, name);
-	if(sym == NULL) {
+	if(sym == NULL || sym->storage == NULL) {
 		fail(t, line, "undefined variable '%s'", name);
 		return;
 	}
-	if(sym->kind == SYM_PTR) {
-		fail(t, line, "pointer '%s' assigned from an integer", name);
+	if(deref) {
+		CirValue *addr = emit_load_int(t, cur, sym->storage);
+		emit_store_int(t, cur, addr, value);
 		return;
 	}
-	if(sym->storage == NULL) {
-		fail(t, line, "variable '%s' has no storage", name);
-		return;
-	}
-	if(sym->kind == SYM_AGG) {
-		PtrExpr *base = new_ptr_expr(t, sym->storage, NULL, 0);
-		CirValue *address = materialize_addr(t, cur, base, line);
-		if(address != NULL) {
-			emit_store(t, cur, address, value, line);
-		}
-		return;
-	}
-	emit_store(t, cur, sym->storage, value, line);
-}
-
-static PtrExpr *eval_pointer_rhs(Trans *t, FuncInfo *fi, CirBlock *cur,
-								 RawInst *inst) {
-	if(inst->has_bin) {
-		if(inst->bin_op != '+') {
-			fail(t, inst->line, "unsupported pointer arithmetic");
-			return NULL;
-		}
-		bool left_ptr = operand_is_pointer(t, fi, &inst->a) ||
-						(inst->a.kind == OP_ADDR);
-		bool right_ptr = operand_is_pointer(t, fi, &inst->b) ||
-						 (inst->b.kind == OP_ADDR);
-		if(left_ptr == right_ptr) {
-			fail(t, inst->line, "malformed pointer addition");
-			return NULL;
-		}
-		const Operand *base_op = left_ptr ? &inst->a : &inst->b;
-		const Operand *offset_op = left_ptr ? &inst->b : &inst->a;
-		PtrExpr *base = ptr_from_operand(t, fi, cur, base_op, inst->line);
-		if(base == NULL) {
-			return NULL;
-		}
-		if(offset_op->kind == OP_CONST) {
-			long long offset = (long long)base->offset + offset_op->value;
-			if(offset < INT_MIN || offset > INT_MAX) {
-				fail(t, inst->line, "pointer offset overflow");
-				return NULL;
-			}
-			base->offset = (int)offset;
-			return base;
-		}
-		CirValue *offset_value = emit_scalar(t, fi, cur, offset_op, inst->line);
-		if(offset_value == NULL) {
-			return NULL;
-		}
-		CirValue *index = new_temp(t, type_int(t->module->types));
-		CirInst *div = cir_inst_new(t->module, CIR_BIN);
-		div->result = index;
-		div->a = offset_value;
-		div->b = new_const_int(t, 4);
-		div->bin = CIR_DIV;
-		div->type = type_int(t->module->types);
-		append_inst(t, cur, div);
-		if(base->index != NULL) {
-			CirValue *sum = new_temp(t, type_int(t->module->types));
-			CirInst *add = cir_inst_new(t->module, CIR_BIN);
-			add->result = sum;
-			add->a = base->index;
-			add->b = index;
-			add->bin = CIR_ADD;
-			add->type = type_int(t->module->types);
-			append_inst(t, cur, add);
-			base->index = sum;
-		} else {
-			base->index = index;
-		}
-		return base;
-	}
-	if(inst->a.kind == OP_CONST || inst->a.kind == OP_DEREF) {
-		fail(t, inst->line, "expected a pointer source");
-		return NULL;
-	}
-	return ptr_from_operand(t, fi, cur, &inst->a, inst->line);
-}
-
-static void assign_pointer(Trans *t, FuncInfo *fi, RawInst *inst,
-						   PtrExpr *expr) {
-	if(expr == NULL) {
-		return;
-	}
-	Sym *target = find_sym(t, fi, inst->name);
-	if(target == NULL) {
-		fail(t, inst->line, "undefined variable '%s'", inst->name);
-		return;
-	}
-	if(target->kind != SYM_PTR) {
-		fail(t, inst->line, "pointer assignment to non-pointer '%s'", target->name);
-		return;
-	}
-	if(target->is_param) {
-		fail(t, inst->line, "cannot assign to aggregate parameter '%s'", target->name);
-		return;
-	}
-	if(target->ptr != NULL) {
-		fail(t, inst->line, "pointer value '%s' is assigned more than once", target->name);
-		return;
-	}
-	target->ptr = expr;
+	emit_store_int(t, cur, sym->storage, value);
 }
 
 static void translate_assignment(Trans *t, FuncInfo *fi, CirBlock *cur,
 								 RawInst *inst) {
-	if(inst->lhs_deref) {
-		Sym *target = find_sym(t, fi, inst->name);
-		if(target == NULL) {
-			fail(t, inst->line, "undefined variable '%s'", inst->name);
-			return;
-		}
-		if(inst->has_bin) {
-			CirValue *left = emit_scalar(t, fi, cur, &inst->a, inst->line);
-			CirValue *right =
-				left != NULL ? emit_scalar(t, fi, cur, &inst->b, inst->line)
-							 : NULL;
-			if(left == NULL || right == NULL) {
-				return;
-			}
-			CirBinOp bin;
-			if(!parse_bin(inst->bin_op, &bin)) {
-				fail(t, inst->line, "unknown binary operator");
-				return;
-			}
-			CirValue *result = new_temp(t, type_int(t->module->types));
-			CirInst *op = cir_inst_new(t->module, CIR_BIN);
-			op->result = result;
-			op->a = left;
-			op->b = right;
-			op->bin = bin;
-			op->type = type_int(t->module->types);
-			append_inst(t, cur, op);
-			emit_scalar_target(t, fi, cur, target->name, true, result, inst->line);
-			return;
-		}
-		CirValue *value = emit_scalar(t, fi, cur, &inst->a, inst->line);
-		if(value == NULL) {
-			return;
-		}
-		emit_scalar_target(t, fi, cur, target->name, true, value, inst->line);
-		return;
-	}
-
-	Sym *target = find_sym(t, fi, inst->name);
-	if(target == NULL) {
-		fail(t, inst->line, "undefined variable '%s'", inst->name);
-		return;
-	}
-	if(target->kind == SYM_PTR) {
-		PtrExpr *expr = eval_pointer_rhs(t, fi, cur, inst);
-		if(expr != NULL) {
-			assign_pointer(t, fi, inst, expr);
-		}
-		return;
-	}
 	if(inst->has_bin) {
-		CirValue *left = emit_scalar(t, fi, cur, &inst->a, inst->line);
+		CirValue *left = emit_operand(t, fi, cur, &inst->a, inst->line);
 		CirValue *right =
-			left != NULL ? emit_scalar(t, fi, cur, &inst->b, inst->line)
+			left != NULL ? emit_operand(t, fi, cur, &inst->b, inst->line)
 						 : NULL;
 		if(left == NULL || right == NULL) {
 			return;
@@ -1744,52 +975,40 @@ static void translate_assignment(Trans *t, FuncInfo *fi, CirBlock *cur,
 		op->b = right;
 		op->bin = bin;
 		op->type = type_int(t->module->types);
-		append_inst(t, cur, op);
-		emit_scalar_target(t, fi, cur, target->name, false, result, inst->line);
+		append_inst(cur, op);
+		emit_target(t, fi, cur, inst->name, inst->lhs_deref, result, inst->line);
 		return;
 	}
-	CirValue *value = emit_scalar(t, fi, cur, &inst->a, inst->line);
+	CirValue *value = emit_operand(t, fi, cur, &inst->a, inst->line);
 	if(value == NULL) {
 		return;
 	}
-	emit_scalar_target(t, fi, cur, target->name, false, value, inst->line);
+	emit_target(t, fi, cur, inst->name, inst->lhs_deref, value, inst->line);
 }
 
 static void translate_call(Trans *t, FuncInfo *fi, CirBlock *cur,
-						   RawInst *inst) {
+						   RawInst *inst,
+						   DEQUE_T(CirValue *) *pending_args) {
 	FuncInfo *callee = strmap_get(t->func_by_name, inst->callee);
 	if(callee == NULL) {
 		fail(t, inst->line, "undefined function '%s'", inst->callee);
 		return;
 	}
+	size_t wanted = dq_len(callee->params);
+	if(dq_len(*pending_args) < wanted) {
+		fail(t, inst->line, "not enough ARG values for call to '%s'", inst->callee);
+		return;
+	}
 	CirInst *call = cir_inst_new(t->module, CIR_CALL);
 	call->callee = dup_string(t, inst->callee);
 	call->is_builtin = false;
-	dq_foreach(inst->args, k) {
-		Operand *arg = &dq_at(inst->args, k);
-		Sym *param = dq_at(callee->params, k);
-		if(param->kind == SYM_PTR) {
-			PtrExpr *expr = ptr_from_operand(t, fi, cur, arg, inst->line);
-			if(expr == NULL) {
-				return;
-			}
-			CirValue *address =
-				materialize_addr(t, cur, expr, inst->line);
-			if(address == NULL) {
-				return;
-			}
-			dq_push_back_handle(call->args, address);
-		} else {
-			CirValue *value = emit_scalar(t, fi, cur, arg, inst->line);
-			if(value == NULL) {
-				return;
-			}
-			dq_push_back_handle(call->args, value);
-		}
+	for(size_t k = 0; k < wanted; ++k) {
+		CirValue *val = dq_pop_back(*pending_args);
+		dq_push_back_handle(call->args, val);
 	}
 	call->result = new_temp(t, type_int(t->module->types));
-	append_inst(t, cur, call);
-	emit_scalar_target(t, fi, cur, inst->name, false, call->result, inst->line);
+	append_inst(cur, call);
+	emit_target(t, fi, cur, inst->name, inst->lhs_deref, call->result, inst->line);
 }
 
 static void translate_read(Trans *t, FuncInfo *fi, CirBlock *cur,
@@ -1798,13 +1017,13 @@ static void translate_read(Trans *t, FuncInfo *fi, CirBlock *cur,
 	call->callee = dup_string(t, "read");
 	call->is_builtin = true;
 	call->result = new_temp(t, type_int(t->module->types));
-	append_inst(t, cur, call);
-	emit_scalar_target(t, fi, cur, inst->name, false, call->result, inst->line);
+	append_inst(cur, call);
+	emit_target(t, fi, cur, inst->name, false, call->result, inst->line);
 }
 
 static void translate_write(Trans *t, FuncInfo *fi, CirBlock *cur,
 							RawInst *inst) {
-	CirValue *value = emit_scalar(t, fi, cur, &inst->a, inst->line);
+	CirValue *value = emit_operand(t, fi, cur, &inst->a, inst->line);
 	if(value == NULL) {
 		return;
 	}
@@ -1813,14 +1032,14 @@ static void translate_write(Trans *t, FuncInfo *fi, CirBlock *cur,
 	call->is_builtin = true;
 	call->result = new_temp(t, type_int(t->module->types));
 	dq_push_back_handle(call->args, value);
-	append_inst(t, cur, call);
+	append_inst(cur, call);
 }
 
 static ssize_t next_exec_index(FuncInfo *fi, size_t start) {
 	size_t count = dq_len(fi->raw->insts);
 	for(size_t i = start; i < count; ++i) {
 		RawOp op = dq_at(fi->raw->insts, i).op;
-		if(op == RAW_DEC || op == RAW_ARG) {
+		if(op == RAW_DEC) {
 			continue;
 		}
 		return (ssize_t)i;
@@ -1844,36 +1063,42 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 	/* All entry-block allocas must precede every other instruction. */
 	strmap_foreach(fi->syms, entry_sym) {
 		Sym *sym = entry_sym->value;
-		if(sym->is_param || sym->kind == SYM_PTR) {
-			continue;
-		}
-		Type *type = NULL;
-		if(sym->kind == SYM_AGG) {
-			type = type_array(t->module->types, type_int(t->module->types), (int)(sym->dec_size / 4));
-		} else {
-			type = type_int(t->module->types);
-		}
+		Type *type = sym->is_agg
+						 ? type_array(t->module->types,
+									  type_int(t->module->types),
+									  (int)(sym->dec_size / 4))
+						 : type_int(t->module->types);
+		const char *slot_name =
+			new_local_name(t, fi, sym->name, sym->is_param);
 		CirValue *slot = cir_value_new(
-			t->module, CIR_VAL_SLOT, sym->name, type_ptr(t->module->types), type);
+			t->module, CIR_VAL_SLOT, slot_name, type_ptr(t->module->types), type);
 		sym->storage = slot;
 		CirInst *alloca = cir_inst_new(t->module, CIR_ALLOCA);
 		alloca->result = slot;
 		alloca->type = type;
-		append_inst(t, entry, alloca);
+		append_inst(entry, alloca);
 	}
 
+	/* Initialize parameter slots from parameter values. */
+	dq_foreach(fi->params, p) {
+		Sym *param = dq_at(fi->params, p);
+		emit_store_int(t, entry, param->storage, param->param_val);
+	}
+
+	DEQUE_T(CirValue *) pending_args = NULL;
 	CirBlock *cur = entry;
 	size_t count = dq_len(fi->raw->insts);
 	size_t i = 0;
 	while(i < count) {
 		RawInst *inst = &dq_at(fi->raw->insts, i);
-		if(inst->op == RAW_DEC || inst->op == RAW_ARG) {
+		if(inst->op == RAW_DEC) {
 			++i;
 			continue;
 		}
 		if(inst->op == RAW_LABEL) {
 			CirBlock *target = strmap_get(fi->labels, inst->label);
 			if(target == NULL) {
+				dq_free_handle(pending_args);
 				fail(t, inst->line, "missing block for label '%s'", inst->label);
 				return false;
 			}
@@ -1889,9 +1114,20 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 		}
 
 		switch(inst->op) {
+		case RAW_ARG: {
+			CirValue *val = emit_operand(t, fi, cur, &inst->a, inst->line);
+			if(val == NULL) {
+				dq_free_handle(pending_args);
+				return false;
+			}
+			dq_push_back_handle(pending_args, val);
+			++i;
+			break;
+		}
 		case RAW_GOTO: {
 			CirBlock *target = strmap_get(fi->labels, inst->label);
 			if(target == NULL) {
+				dq_free_handle(pending_args);
 				fail(t, inst->line, "undefined label '%s'", inst->label);
 				return false;
 			}
@@ -1900,20 +1136,23 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 			break;
 		}
 		case RAW_IF: {
-			CirValue *left = emit_scalar(t, fi, cur, &inst->a, inst->line);
+			CirValue *left = emit_operand(t, fi, cur, &inst->a, inst->line);
 			CirValue *right =
-				left != NULL ? emit_scalar(t, fi, cur, &inst->b, inst->line)
+				left != NULL ? emit_operand(t, fi, cur, &inst->b, inst->line)
 							 : NULL;
 			if(left == NULL || right == NULL) {
+				dq_free_handle(pending_args);
 				return false;
 			}
 			CirCmp cmp;
 			if(!parse_cmp(inst->cmp, &cmp)) {
+				dq_free_handle(pending_args);
 				fail(t, inst->line, "unknown comparison operator");
 				return false;
 			}
 			CirBlock *true_block = strmap_get(fi->labels, inst->label);
 			if(true_block == NULL) {
+				dq_free_handle(pending_args);
 				fail(t, inst->line, "undefined label '%s'", inst->label);
 				return false;
 			}
@@ -1924,6 +1163,7 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 				RawInst *goto_inst = &dq_at(fi->raw->insts, i + 1);
 				false_block = strmap_get(fi->labels, goto_inst->label);
 				if(false_block == NULL) {
+					dq_free_handle(pending_args);
 					fail(t, goto_inst->line, "undefined label '%s'", goto_inst->label);
 					return false;
 				}
@@ -1931,13 +1171,19 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 			} else {
 				ssize_t next = next_exec_index(fi, i + 1);
 				if(next < 0) {
-					fail(t, inst->line, "conditional fallthrough at end of function");
-					return false;
+					false_block =
+						cir_block_new(t->module, fn, new_block_name(t));
+					emit_condbr(t, cur, cmp, left, right, true_block, false_block);
+					emit_ret(t, false_block, new_const_int(t, 0));
+					++i;
+					cur = false_block;
+					break;
 				}
 				RawInst *next_inst = &dq_at(fi->raw->insts, (size_t)next);
 				if(next_inst->op == RAW_LABEL) {
 					false_block = strmap_get(fi->labels, next_inst->label);
 					if(false_block == NULL) {
+						dq_free_handle(pending_args);
 						fail(t, next_inst->line, "missing block for label '%s'", next_inst->label);
 						return false;
 					}
@@ -1958,19 +1204,19 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 			break;
 		}
 		case RAW_RETURN: {
-			CirValue *value = emit_scalar(t, fi, cur, &inst->a, inst->line);
+			CirValue *value = emit_operand(t, fi, cur, &inst->a, inst->line);
 			if(value == NULL) {
+				dq_free_handle(pending_args);
 				return false;
 			}
-			CirInst *ret = cir_inst_new(t->module, CIR_RET);
-			ret->a = value;
-			append_inst(t, cur, ret);
+			emit_ret(t, cur, value);
 			++i;
 			break;
 		}
 		case RAW_WRITE:
 			translate_write(t, fi, cur, inst);
 			if(!t->ok) {
+				dq_free_handle(pending_args);
 				return false;
 			}
 			++i;
@@ -1978,6 +1224,7 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 		case RAW_READ:
 			translate_read(t, fi, cur, inst);
 			if(!t->ok) {
+				dq_free_handle(pending_args);
 				return false;
 			}
 			++i;
@@ -1985,27 +1232,32 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 		case RAW_ASSIGN:
 			translate_assignment(t, fi, cur, inst);
 			if(!t->ok) {
+				dq_free_handle(pending_args);
 				return false;
 			}
 			++i;
 			break;
 		case RAW_CALL:
-			translate_call(t, fi, cur, inst);
+			translate_call(t, fi, cur, inst, &pending_args);
 			if(!t->ok) {
+				dq_free_handle(pending_args);
 				return false;
 			}
 			++i;
 			break;
 		case RAW_DEC:
-		case RAW_ARG:
 		case RAW_LABEL:
 			++i;
 			break;
 		}
 	}
-	if(!block_terminated(cur) && prune_unreachable_blocks(t->module, fn, cur)) {
-		fail(t, fi->raw->line, "function '%s' falls off the end", fi->raw->name);
-		return false;
+	dq_free_handle(pending_args);
+	/* Ensure every block has a terminator (fallthroughs at end return #0). */
+	dq_foreach(fn->blocks, bi) {
+		CirBlock *block = dq_at(fn->blocks, bi);
+		if(!block_terminated(block)) {
+			emit_ret(t, block, new_const_int(t, 0));
+		}
 	}
 	return true;
 }
@@ -2013,12 +1265,11 @@ static bool translate_function(Trans *t, FuncInfo *fi) {
 static bool create_module_decls(Trans *t) {
 	strmap_foreach(t->globals, entry) {
 		Sym *sym = entry->value;
-		Type *type = NULL;
-		if(sym->kind == SYM_AGG) {
-			type = type_array(t->module->types, type_int(t->module->types), (int)(sym->dec_size / 4));
-		} else {
-			type = type_int(t->module->types);
-		}
+		Type *type = sym->is_agg
+						 ? type_array(t->module->types,
+									  type_int(t->module->types),
+									  (int)(sym->dec_size / 4))
+						 : type_int(t->module->types);
 		CirValue *value = cir_value_new(
 			t->module, CIR_VAL_GLOBAL, sym->name, type_ptr(t->module->types), type);
 		sym->storage = value;
@@ -2029,11 +1280,8 @@ static bool create_module_decls(Trans *t) {
 		FuncInfo *fi = dq_at(t->funcs, i);
 		DEQUE_T(Type *) param_types = NULL;
 		dq_foreach(fi->params, j) {
-			Sym *param = dq_at(fi->params, j);
-			Type *type = param->kind == SYM_PTR
-							 ? t->agg_param_type
-							 : type_int(t->module->types);
-			dq_push_back_handle(param_types, type);
+			(void)j;
+			dq_push_back_handle(param_types, type_int(t->module->types));
 		}
 		Type *sig = type_func(t->module->types,
 							  type_int(t->module->types),
@@ -2044,16 +1292,10 @@ static bool create_module_decls(Trans *t) {
 		fi->cir = fn;
 		dq_foreach(fi->params, j) {
 			Sym *param = dq_at(fi->params, j);
-			CirValue *value = NULL;
-			if(param->kind == SYM_PTR) {
-				value = cir_value_new(
-					t->module, CIR_VAL_ADDR, param->name, type_ptr(t->module->types), t->agg_param_type);
-				param->ptr = new_ptr_expr(t, value, NULL, 0);
-			} else {
-				value = cir_value_new(
-					t->module, CIR_VAL_SLOT, param->name, type_ptr(t->module->types), type_int(t->module->types));
-			}
-			param->storage = value;
+			const char *pname = new_local_name(t, fi, param->name, false);
+			CirValue *value = cir_value_new(
+				t->module, CIR_VAL_PARAM, pname, type_int(t->module->types), NULL);
+			param->param_val = value;
 			dq_push_back_handle(fn->params, value);
 		}
 	}
@@ -2072,17 +1314,8 @@ CirModule *cir_parse_mmc(FILE *in, FILE *err) {
 	Trans *t = &trans;
 
 	if(!parse_mmc_lines(t, in) || !build_func_infos(t) ||
-	   !resolve_call_args(t) || !scan_uses(t) || !setup_globals(t) ||
-	   !setup_locals(t) || !infer_types(t)) {
-		trans_cleanup(t, false);
-		return NULL;
-	}
-
-	unsigned param_words = compute_param_words(t);
-	t->agg_param_type = type_array(t->module->types,
-								   type_int(t->module->types),
-								   (int)param_words);
-	if(!create_module_decls(t)) {
+	   !scan_uses(t) || !setup_globals(t) || !setup_locals(t) ||
+	   !create_module_decls(t)) {
 		trans_cleanup(t, false);
 		return NULL;
 	}

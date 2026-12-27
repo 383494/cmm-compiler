@@ -74,6 +74,32 @@ bool cir_pass_constfold(CirModule *module, CirFunction *function) {
 				if(cir_edit_replace_uses(function, inst->result, constant)) {
 					changed = true;
 				}
+			} else if(inst->op == CIR_PHI && module->ssa &&
+					  inst->result != NULL) {
+				CirValue *unique = NULL;
+				bool trivial = true;
+				dq_foreach(inst->phi.values, k) {
+					CirValue *val = dq_at(inst->phi.values, k);
+					if(val == inst->result) {
+						continue;
+					}
+					if(unique == NULL) {
+						unique = val;
+					} else if(unique != val) {
+						int32_t c1 = 0, c2 = 0;
+						if(!(cir_value_const_int(unique, &c1) &&
+							 cir_value_const_int(val, &c2) &&
+							 c1 == c2)) {
+							trivial = false;
+							break;
+						}
+					}
+				}
+				if(trivial && unique != NULL) {
+					if(cir_edit_replace_uses(function, inst->result, unique)) {
+						changed = true;
+					}
+				}
 			} else if(inst->op == CIR_CONDBR) {
 				int32_t lhs = 0;
 				int32_t rhs = 0;

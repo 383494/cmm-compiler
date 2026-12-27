@@ -90,7 +90,8 @@ struct CirInst {
 			DEQUE_T(CirValue *) args;
 		};
 		struct {
-			int offset;   // CIR_GEP byte offset
+			int offset;         // CIR_GEP byte offset
+			bool byte_offset;   // CIR_GEP adds raw byte offset (no stride scaling)
 		};
 		struct {
 			DEQUE_T(CirValue *) values;   // CIR_PHI incoming values

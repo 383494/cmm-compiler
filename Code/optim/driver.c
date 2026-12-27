@@ -11,6 +11,7 @@ static void cleanup_fixpoint(CirModule *module, CirFunction *function) {
 	bool changed = false;
 	unsigned iteration = 0;
 	do {
+		changed = false;
 		if(cir_pass_constfold(module, function)) {
 			changed = true;
 		}
@@ -104,4 +105,7 @@ void cir_out_of_ssa(CirModule *module) {
 		(void)cir_pass_out_of_ssa(module, dq_at(module->functions, i));
 	}
 	module->ssa = false;
+	dq_foreach(module->functions, i) {
+		cleanup_fixpoint(module, dq_at(module->functions, i));
+	}
 }

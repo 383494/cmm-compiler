@@ -28,6 +28,7 @@ typedef struct {
 	Type *type;
 	CirBinOp bin;
 	int offset;
+	bool byte_offset;
 	CseOperand a;
 	CseOperand b;
 } CseKey;
@@ -138,6 +139,7 @@ static bool make_key(const CirInst *inst, CseKey *key) {
 		return false;
 	}
 	key->offset = inst->offset;
+	key->byte_offset = inst->byte_offset;
 	key->a = make_operand(inst->a);
 	key->b = make_operand(inst->b);
 	return true;
@@ -146,6 +148,7 @@ static bool make_key(const CirInst *inst, CseKey *key) {
 static bool key_equal(const CseKey *lhs, const CseKey *rhs) {
 	return lhs->op == rhs->op && lhs->type == rhs->type &&
 		   lhs->bin == rhs->bin && lhs->offset == rhs->offset &&
+		   lhs->byte_offset == rhs->byte_offset &&
 		   operand_equal(&lhs->a, &rhs->a) &&
 		   operand_equal(&lhs->b, &rhs->b);
 }
@@ -178,6 +181,7 @@ static uint64_t key_hash(const CseKey *key) {
 	hash = hash_mix(hash, (uint64_t)(uintptr_t)key->type);
 	hash = hash_mix(hash, (uint64_t)key->bin);
 	hash = hash_mix(hash, (uint64_t)(unsigned)key->offset);
+	hash = hash_mix(hash, (uint64_t)key->byte_offset);
 	hash = hash_operand(hash, &key->a);
 	hash = hash_operand(hash, &key->b);
 	return hash;

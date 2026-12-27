@@ -65,7 +65,7 @@ feature_value() {
 
 run() {
     status=0
-    "$parser" "$1" "$irfile" >"$tmp" 2>&1 || status=$?
+    "$parser" -i cmm "$1" "$irfile" >"$tmp" 2>&1 || status=$?
 }
 
 joined_sorted() {

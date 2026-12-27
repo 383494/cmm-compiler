@@ -165,7 +165,7 @@ static void rename_block(RenameCtx *ctx, size_t block_index,
 	free(saved);
 }
 
-static bool place_phis(CirModule *module, RenameCtx *ctx,
+static bool place_phis(CirModule *module, RenameCtx *ctx, size_t v,
 					   const bool *df, const int *def_blocks,
 					   size_t def_block_count, size_t *phi_prefix) {
 	bool placed = false;
@@ -177,40 +177,37 @@ static bool place_phis(CirModule *module, RenameCtx *ctx,
 		free(work);
 		abort();
 	}
-	for(size_t v = 0; v < ctx->candidate_count; ++v) {
-		memset(def_mark, 0, n * sizeof *def_mark);
-		size_t top = 0;
-		for(size_t i = 0; i < def_block_count; ++i) {
-			size_t b = (size_t)def_blocks[i];
-			if(b < n && !def_mark[b]) {
-				def_mark[b] = true;
-				work[top++] = b;
-			}
+	size_t top = 0;
+	for(size_t i = 0; i < def_block_count; ++i) {
+		size_t b = (size_t)def_blocks[i];
+		if(b < n && !def_mark[b]) {
+			def_mark[b] = true;
+			work[top++] = b;
 		}
-		while(top > 0) {
-			size_t d = work[--top];
-			for(size_t y = 0; y < n; ++y) {
-				if(!df[d * n + y] ||
-				   ctx->phi_values[v * n + y] != NULL) {
-					continue;
-				}
-				CirBlock *block = cir_dom_block_at(ctx->dom, y);
-				CirValue *phi_value = cir_value_new(
-					module, CIR_VAL_TEMP, cir_format(module, "ssa_%u_%u", ctx->candidates[v].slot->id, block != NULL ? block->id : (unsigned)y), ctx->candidates[v].type, NULL);
-				CirInst *phi = cir_inst_new(module, CIR_PHI);
-				phi->result = phi_value;
-				phi->type = ctx->candidates[v].type;
-				if(block != NULL) {
-					cir_edit_insert_inst(block, phi_prefix[y], phi);
-					phi_prefix[y]++;
-				}
-				ctx->phi_values[v * n + y] = phi_value;
-				ctx->phi_insts[v * n + y] = phi;
-				placed = true;
-				if(!def_mark[y]) {
-					def_mark[y] = true;
-					work[top++] = y;
-				}
+	}
+	while(top > 0) {
+		size_t d = work[--top];
+		for(size_t y = 0; y < n; ++y) {
+			if(!df[d * n + y] ||
+			   ctx->phi_values[v * n + y] != NULL) {
+				continue;
+			}
+			CirBlock *block = cir_dom_block_at(ctx->dom, y);
+			CirValue *phi_value = cir_value_new(
+				module, CIR_VAL_TEMP, cir_format(module, "ssa_%u_%u", ctx->candidates[v].slot->id, block != NULL ? block->id : (unsigned)y), ctx->candidates[v].type, NULL);
+			CirInst *phi = cir_inst_new(module, CIR_PHI);
+			phi->result = phi_value;
+			phi->type = ctx->candidates[v].type;
+			if(block != NULL) {
+				cir_edit_insert_inst(block, phi_prefix[y], phi);
+				phi_prefix[y]++;
+			}
+			ctx->phi_values[v * n + y] = phi_value;
+			ctx->phi_insts[v * n + y] = phi;
+			placed = true;
+			if(!def_mark[y]) {
+				def_mark[y] = true;
+				work[top++] = y;
 			}
 		}
 	}
@@ -406,7 +403,7 @@ bool cir_pass_mem2reg(CirModule *module, CirFunction *function) {
 				def_blocks[def_count++] = (int)b;
 			}
 		}
-		place_phis(module, &ctx, df, def_blocks, def_count, phi_prefix);
+		place_phis(module, &ctx, v, df, def_blocks, def_count, phi_prefix);
 		free(def_blocks);
 	}
 

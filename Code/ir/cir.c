@@ -277,6 +277,14 @@ static bool block_in_function(const CirFunction *function,
 	return false;
 }
 
+static bool type_is_int_or_ptr(const Type *type) {
+	return type != NULL && (type->kind == TY_INT || type->kind == TY_PTR);
+}
+
+static bool types_scalar_compat(const Type *lhs, const Type *rhs) {
+	return lhs == rhs || (type_is_int_or_ptr(lhs) && type_is_int_or_ptr(rhs));
+}
+
 static bool type_valid(const Type *type) {
 	if(type == NULL) {
 		return false;
@@ -797,8 +805,14 @@ static bool verify_function(const CirModule *module,
 				if(inst->type == NULL || !type_is_scalar(inst->type) ||
 				   !type_valid(inst->type) || inst->a == NULL ||
 				   !check_operand(module, by_id, inst->a, err) ||
-				   inst->a->type->kind != TY_PTR ||
-				   inst->a->pointee != inst->type) {
+				   !type_is_int_or_ptr(inst->a->type) ||
+				   (inst->a->type->kind == TY_INT &&
+					inst->a->kind != CIR_VAL_TEMP &&
+					inst->a->kind != CIR_VAL_PARAM) ||
+				   (value_pointee(inst->a) != NULL &&
+					value_pointee(inst->a) != inst->type &&
+					!(inst->type->kind == TY_INT &&
+					  value_pointee(inst->a)->kind == TY_ARRAY))) {
 					VFAIL("IR verifier: malformed load\n");
 				}
 				if(!define_result(module, by_id, defined, inst, CIR_VAL_TEMP, inst->type, err)) {
@@ -811,9 +825,15 @@ static bool verify_function(const CirModule *module,
 				   inst->a == NULL || inst->b == NULL ||
 				   !check_operand(module, by_id, inst->a, err) ||
 				   !check_operand(module, by_id, inst->b, err) ||
-				   inst->a->type->kind != TY_PTR ||
-				   inst->a->pointee != inst->type ||
-				   inst->b->type != inst->type) {
+				   !type_is_int_or_ptr(inst->a->type) ||
+				   (inst->a->type->kind == TY_INT &&
+					inst->a->kind != CIR_VAL_TEMP &&
+					inst->a->kind != CIR_VAL_PARAM) ||
+				   (value_pointee(inst->a) != NULL &&
+					value_pointee(inst->a) != inst->type &&
+					!(inst->type->kind == TY_INT &&
+					  value_pointee(inst->a)->kind == TY_ARRAY)) ||
+				   !types_scalar_compat(inst->b->type, inst->type)) {
 					VFAIL("IR verifier: malformed store\n");
 				}
 				break;
@@ -822,43 +842,53 @@ static bool verify_function(const CirModule *module,
 				   !type_valid(inst->type) || inst->a == NULL ||
 				   !check_operand(module, by_id, inst->a, err) ||
 				   inst->a->type->kind != TY_PTR ||
-				   inst->a->pointee == NULL || inst->offset < 0 ||
 				   inst->result == NULL ||
 				   inst->result->pointee != inst->type) {
 					VFAIL("IR verifier: malformed gep\n");
 				}
-				if(inst->b != NULL) {
-					if(!check_operand(module, by_id, inst->b, err) ||
-					   inst->b->type->kind != TY_INT ||
-					   inst->a->pointee->kind != TY_ARRAY ||
-					   inst->a->pointee->elem != inst->type) {
-						VFAIL("IR verifier: malformed indexed gep\n");
-					}
-				} else if(inst->a->pointee->kind == TY_STRUCT) {
-					bool found = false;
-					if(inst->a->pointee->struc == NULL) {
-						VFAIL("IR verifier: malformed member gep\n");
-					}
-					dq_foreach(inst->a->pointee->struc->fields, k) {
-						StructField *field = &dq_at(
-							inst->a->pointee->struc->fields, k);
-						if((int)field->offset == inst->offset &&
-						   field->type == inst->type) {
-							found = true;
-							break;
-						}
-					}
-					if(!found) {
-						VFAIL("IR verifier: gep offset has no field\n");
-					}
-				} else if(inst->a->pointee->kind == TY_ARRAY) {
-					unsigned end = (unsigned)inst->offset +
-								   type_size(inst->type);
-					if(end > type_size(inst->a->pointee)) {
-						VFAIL("IR verifier: byte gep leaves the array\n");
+				if(inst->byte_offset) {
+					if(inst->b != NULL &&
+					   (!check_operand(module, by_id, inst->b, err) ||
+						inst->b->type->kind != TY_INT)) {
+						VFAIL("IR verifier: malformed byte gep\n");
 					}
 				} else {
-					VFAIL("IR verifier: malformed offset gep\n");
+					if(inst->a->pointee == NULL || inst->offset < 0) {
+						VFAIL("IR verifier: malformed gep\n");
+					}
+					if(inst->b != NULL) {
+						if(!check_operand(module, by_id, inst->b, err) ||
+						   inst->b->type->kind != TY_INT ||
+						   inst->a->pointee->kind != TY_ARRAY ||
+						   inst->a->pointee->elem != inst->type) {
+							VFAIL("IR verifier: malformed indexed gep\n");
+						}
+					} else if(inst->a->pointee->kind == TY_STRUCT) {
+						bool found = false;
+						if(inst->a->pointee->struc == NULL) {
+							VFAIL("IR verifier: malformed member gep\n");
+						}
+						dq_foreach(inst->a->pointee->struc->fields, k) {
+							StructField *field = &dq_at(
+								inst->a->pointee->struc->fields, k);
+							if((int)field->offset == inst->offset &&
+							   field->type == inst->type) {
+								found = true;
+								break;
+							}
+						}
+						if(!found) {
+							VFAIL("IR verifier: gep offset has no field\n");
+						}
+					} else if(inst->a->pointee->kind == TY_ARRAY) {
+						unsigned end = (unsigned)inst->offset +
+									   type_size(inst->type);
+						if(end > type_size(inst->a->pointee)) {
+							VFAIL("IR verifier: byte gep leaves the array\n");
+						}
+					} else {
+						VFAIL("IR verifier: malformed offset gep\n");
+					}
 				}
 				if(!define_result(module, by_id, defined, inst, CIR_VAL_ADDR, type_ptr(module->types), err)) {
 					VFAIL("IR verifier: malformed gep result\n");
@@ -885,8 +915,8 @@ static bool verify_function(const CirModule *module,
 					inst->type->kind != TY_FLOAT) ||
 				   !check_operand(module, by_id, inst->a, err) ||
 				   !check_operand(module, by_id, inst->b, err) ||
-				   inst->a->type != inst->type ||
-				   inst->b->type != inst->type) {
+				   !types_scalar_compat(inst->a->type, inst->type) ||
+				   !types_scalar_compat(inst->b->type, inst->type)) {
 					VFAIL("IR verifier: malformed binary instruction\n");
 				}
 				if(!define_result(module, by_id, defined, inst, CIR_VAL_TEMP, inst->type, err)) {
@@ -911,7 +941,7 @@ static bool verify_function(const CirModule *module,
 						}
 						CirValue *arg = dq_front(inst->args);
 						if(!check_operand(module, by_id, arg, err) ||
-						   arg->type != result_type ||
+						   !types_scalar_compat(arg->type, result_type) ||
 						   !define_result(module, by_id, defined, inst, CIR_VAL_TEMP, result_type, err)) {
 							VFAIL("IR verifier: malformed WRITE\n");
 						}
@@ -941,7 +971,7 @@ static bool verify_function(const CirModule *module,
 						   arg->type->kind != TY_PTR) {
 							VFAIL("IR verifier: aggregate argument mismatch\n");
 						}
-					} else if(arg->type != expected) {
+					} else if(!types_scalar_compat(arg->type, expected)) {
 						VFAIL("IR verifier: call argument type mismatch\n");
 					}
 				}
@@ -969,7 +999,7 @@ static bool verify_function(const CirModule *module,
 				dq_foreach(inst->phi.values, k) {
 					CirValue *value = dq_at(inst->phi.values, k);
 					if(!check_operand(module, by_id, value, err) ||
-					   value->type != inst->type) {
+					   !types_scalar_compat(value->type, inst->type)) {
 						VFAIL("IR verifier: malformed phi operand\n");
 					}
 				}
@@ -996,9 +1026,10 @@ static bool verify_function(const CirModule *module,
 				   inst->b == NULL ||
 				   !check_operand(module, by_id, inst->a, err) ||
 				   !check_operand(module, by_id, inst->b, err) ||
-				   inst->a->type != inst->b->type ||
+				   !types_scalar_compat(inst->a->type, inst->b->type) ||
 				   (inst->a->type->kind != TY_INT &&
-					inst->a->type->kind != TY_FLOAT) ||
+					inst->a->type->kind != TY_FLOAT &&
+					inst->a->type->kind != TY_PTR) ||
 				   !block_in_function(function, inst->true_block) ||
 				   !block_in_function(function, inst->false_block)) {
 					VFAIL("IR verifier: invalid conditional branch in '%s'\n",
@@ -1015,7 +1046,7 @@ static bool verify_function(const CirModule *module,
 					}
 				} else if(inst->a == NULL ||
 						  !check_operand(module, by_id, inst->a, err) ||
-						  inst->a->type != function->ret ||
+						  !types_scalar_compat(inst->a->type, function->ret) ||
 						  type_is_aggregate(function->ret)) {
 					VFAIL("IR verifier: return type mismatch\n");
 				}

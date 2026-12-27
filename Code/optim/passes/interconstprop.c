@@ -1,5 +1,6 @@
 #include "optim/passes/passes.h"
 
+#include "optim/transform/cfg_edit.h"
 #include "optim/transform/ir_edit.h"
 #include "optim/transform/value.h"
 
@@ -24,8 +25,10 @@ typedef struct {
 	const CirModule *module;
 	CpValue *facts;     // indexed by CirValue.id, includes parameter facts
 	CpValue *returns;   // indexed by function position
+	bool *block_exec;   // indexed by CirBlock.id
 	size_t function_count;
 	unsigned value_limit;
+	unsigned block_limit;
 } CpContext;
 
 static CpValue cp_undef(void) {
@@ -68,6 +71,24 @@ static bool update_fact(CpValue *slot, CpValue value, bool *changed) {
 	return true;
 }
 
+static bool mark_block_exec(CpContext *ctx, const CirBlock *block,
+							bool *changed) {
+	if(block == NULL || block->id > ctx->block_limit) {
+		return false;
+	}
+	if(!ctx->block_exec[block->id]) {
+		ctx->block_exec[block->id] = true;
+		*changed = true;
+		return true;
+	}
+	return false;
+}
+
+static bool is_block_exec(const CpContext *ctx, const CirBlock *block) {
+	return block != NULL && block->id <= ctx->block_limit &&
+		   ctx->block_exec[block->id];
+}
+
 static CpValue value_fact(const CpContext *ctx, const CirValue *value) {
 	if(value == NULL || value->id == 0 ||
 	   value->id > ctx->value_limit || value->type == NULL ||
@@ -81,6 +102,50 @@ static CpValue value_fact(const CpContext *ctx, const CirValue *value) {
 		return ctx->facts[value->id];
 	}
 	return cp_nac();
+}
+
+static bool eval_cmp(CirCmp cmp, int32_t lhs, int32_t rhs) {
+	switch(cmp) {
+	case CIR_EQ:
+		return lhs == rhs;
+	case CIR_NE:
+		return lhs != rhs;
+	case CIR_LT:
+		return lhs < rhs;
+	case CIR_LE:
+		return lhs <= rhs;
+	case CIR_GT:
+		return lhs > rhs;
+	case CIR_GE:
+		return lhs >= rhs;
+	}
+	return false;
+}
+
+static bool edge_executable(const CpContext *ctx, const CirBlock *from,
+							const CirBlock *to) {
+	if(!is_block_exec(ctx, from) || dq_empty(from->insts)) {
+		return false;
+	}
+	const CirInst *term = dq_back(from->insts);
+	if(term->op == CIR_BR) {
+		return term->true_block == to;
+	}
+	if(term->op == CIR_CONDBR) {
+		CpValue lhs = value_fact(ctx, term->a);
+		CpValue rhs = value_fact(ctx, term->b);
+		if(lhs.kind == CP_CONST && rhs.kind == CP_CONST) {
+			CirBlock *taken = eval_cmp(term->cmp, lhs.value, rhs.value)
+								  ? term->true_block
+								  : term->false_block;
+			return taken == to;
+		}
+		if(lhs.kind == CP_NAC || rhs.kind == CP_NAC) {
+			return term->true_block == to || term->false_block == to;
+		}
+		return false;
+	}
+	return false;
 }
 
 static CirFunction *find_function(const CirModule *module, const char *name) {
@@ -115,11 +180,17 @@ static CpValue eval_bin(const CpContext *ctx, const CirInst *inst) {
 	}
 	CpValue lhs = value_fact(ctx, inst->a);
 	CpValue rhs = value_fact(ctx, inst->b);
-	if(lhs.kind == CP_UNDEF || rhs.kind == CP_UNDEF) {
-		return cp_undef();
+	if(inst->bin == CIR_MUL) {
+		if((lhs.kind == CP_CONST && lhs.value == 0) ||
+		   (rhs.kind == CP_CONST && rhs.value == 0)) {
+			return cp_const(0);
+		}
 	}
 	if(lhs.kind == CP_NAC || rhs.kind == CP_NAC) {
 		return cp_nac();
+	}
+	if(lhs.kind == CP_UNDEF || rhs.kind == CP_UNDEF) {
+		return cp_undef();
 	}
 	uint32_t left = (uint32_t)lhs.value;
 	uint32_t right = (uint32_t)rhs.value;
@@ -144,9 +215,18 @@ static CpValue eval_bin(const CpContext *ctx, const CirInst *inst) {
 	return cp_const(cir_value_bits_to_int32(bits));
 }
 
-static CpValue eval_phi(const CpContext *ctx, const CirInst *inst) {
+static CpValue eval_phi(const CpContext *ctx, const CirBlock *block,
+						const CirInst *inst) {
 	CpValue result = cp_undef();
-	dq_foreach(inst->phi.values, i) {
+	size_t count = dq_len(inst->phi.values);
+	if(dq_len(inst->phi.blocks) < count) {
+		count = dq_len(inst->phi.blocks);
+	}
+	for(size_t i = 0; i < count; ++i) {
+		CirBlock *pred = dq_at(inst->phi.blocks, i);
+		if(!edge_executable(ctx, pred, block)) {
+			continue;
+		}
 		CirValue *value = dq_at(inst->phi.values, i);
 		CpValue incoming = value_fact(ctx, value);
 		if(incoming.kind == CP_NAC) {
@@ -179,12 +259,13 @@ static CpValue eval_call(const CpContext *ctx, const CirInst *inst) {
 	return ctx->returns[index];
 }
 
-static CpValue eval_inst(const CpContext *ctx, const CirInst *inst) {
+static CpValue eval_inst(const CpContext *ctx, const CirBlock *block,
+						 const CirInst *inst) {
 	switch(inst->op) {
 	case CIR_BIN:
 		return eval_bin(ctx, inst);
 	case CIR_PHI:
-		return eval_phi(ctx, inst);
+		return eval_phi(ctx, block, inst);
 	case CIR_CALL:
 		return eval_call(ctx, inst);
 	case CIR_LOAD:
@@ -203,9 +284,13 @@ static CpValue eval_inst(const CpContext *ctx, const CirInst *inst) {
 
 static bool analyze_function_values(CpContext *ctx, CirFunction *function,
 									bool *changed) {
+	if(!is_block_exec(ctx, function->entry)) {
+		return true;
+	}
 	bool local_changed = true;
 	size_t iterations = 0;
-	size_t limit = (size_t)ctx->value_limit * 2u + 16u;
+	size_t limit = (size_t)ctx->value_limit * 2u +
+				   dq_len(function->blocks) * 2u + 32u;
 	while(local_changed) {
 		if(iterations++ > limit) {
 			return false;
@@ -213,13 +298,43 @@ static bool analyze_function_values(CpContext *ctx, CirFunction *function,
 		local_changed = false;
 		dq_foreach(function->blocks, i) {
 			CirBlock *block = dq_at(function->blocks, i);
+			if(!is_block_exec(ctx, block)) {
+				continue;
+			}
 			dq_foreach(block->insts, j) {
 				CirInst *inst = dq_at(block->insts, j);
+				if(inst->op == CIR_BR) {
+					if(mark_block_exec(ctx, inst->true_block, changed)) {
+						local_changed = true;
+					}
+					continue;
+				}
+				if(inst->op == CIR_CONDBR) {
+					CpValue lhs = value_fact(ctx, inst->a);
+					CpValue rhs = value_fact(ctx, inst->b);
+					if(lhs.kind == CP_CONST && rhs.kind == CP_CONST) {
+						CirBlock *taken =
+							eval_cmp(inst->cmp, lhs.value, rhs.value)
+								? inst->true_block
+								: inst->false_block;
+						if(mark_block_exec(ctx, taken, changed)) {
+							local_changed = true;
+						}
+					} else if(lhs.kind == CP_NAC || rhs.kind == CP_NAC) {
+						if(mark_block_exec(ctx, inst->true_block, changed)) {
+							local_changed = true;
+						}
+						if(mark_block_exec(ctx, inst->false_block, changed)) {
+							local_changed = true;
+						}
+					}
+					continue;
+				}
 				if(inst->result == NULL || inst->result->type == NULL ||
 				   inst->result->type->kind != TY_INT) {
 					continue;
 				}
-				CpValue computed = eval_inst(ctx, inst);
+				CpValue computed = eval_inst(ctx, block, inst);
 				if(update_fact(&ctx->facts[inst->result->id],
 							   computed,
 							   changed)) {
@@ -239,6 +354,9 @@ static CpValue function_return_fact(const CpContext *ctx,
 	CpValue result = cp_undef();
 	dq_foreach(function->blocks, i) {
 		CirBlock *block = dq_at(function->blocks, i);
+		if(!is_block_exec(ctx, block)) {
+			continue;
+		}
 		dq_foreach(block->insts, j) {
 			CirInst *inst = dq_at(block->insts, j);
 			if(inst->op == CIR_RET) {
@@ -254,6 +372,9 @@ static bool propagate_call_arguments(CpContext *ctx, bool *changed) {
 		CirFunction *caller = dq_at(ctx->module->functions, i);
 		dq_foreach(caller->blocks, bi) {
 			CirBlock *block = dq_at(caller->blocks, bi);
+			if(!is_block_exec(ctx, block)) {
+				continue;
+			}
 			dq_foreach(block->insts, j) {
 				CirInst *inst = dq_at(block->insts, j);
 				if(inst->op != CIR_CALL || inst->is_builtin ||
@@ -262,8 +383,11 @@ static bool propagate_call_arguments(CpContext *ctx, bool *changed) {
 				}
 				CirFunction *callee =
 					find_function(ctx->module, inst->callee);
-				if(callee == NULL ||
-				   callee->linkage == CIR_LINK_EXTERNAL ||
+				if(callee == NULL) {
+					continue;
+				}
+				mark_block_exec(ctx, callee->entry, changed);
+				if(callee->linkage == CIR_LINK_EXTERNAL ||
 				   strcmp(callee->name, "main") == 0) {
 					continue;
 				}
@@ -295,10 +419,12 @@ bool cir_pass_interconstprop(CirModule *module) {
 	}
 	size_t function_count = dq_len(module->functions);
 	unsigned value_limit = module->next_value;
+	unsigned block_limit = module->next_block;
 	CpValue *facts = malloc(((size_t)value_limit + 1) * sizeof *facts);
 	CpValue *returns = malloc((function_count > 0 ? function_count : 1) *
 							  sizeof *returns);
-	if(facts == NULL || returns == NULL) {
+	bool *block_exec = calloc((size_t)block_limit + 1, sizeof *block_exec);
+	if(facts == NULL || returns == NULL || block_exec == NULL) {
 		abort();
 	}
 	for(size_t i = 0; i <= value_limit; ++i) {
@@ -311,17 +437,60 @@ bool cir_pass_interconstprop(CirModule *module) {
 		.module = module,
 		.facts = facts,
 		.returns = returns,
+		.block_exec = block_exec,
 		.function_count = function_count,
 		.value_limit = value_limit,
+		.block_limit = block_limit,
 	};
+
+	bool has_main = false;
+	dq_foreach(module->functions, i) {
+		CirFunction *function = dq_at(module->functions, i);
+		if(strcmp(function->name, "main") == 0 ||
+		   function->linkage == CIR_LINK_EXTERNAL) {
+			if(function->entry != NULL &&
+			   function->entry->id <= block_limit) {
+				block_exec[function->entry->id] = true;
+			}
+			dq_foreach(function->params, p) {
+				CirValue *param = dq_at(function->params, p);
+				if(param->kind == CIR_VAL_PARAM &&
+				   param->id <= value_limit) {
+					facts[param->id] = cp_nac();
+				}
+			}
+			if(strcmp(function->name, "main") == 0) {
+				has_main = true;
+			}
+		}
+	}
+	if(!has_main) {
+		dq_foreach(module->functions, i) {
+			CirFunction *function = dq_at(module->functions, i);
+			if(function->entry != NULL &&
+			   function->entry->id <= block_limit) {
+				block_exec[function->entry->id] = true;
+			}
+			dq_foreach(function->params, p) {
+				CirValue *param = dq_at(function->params, p);
+				if(param->kind == CIR_VAL_PARAM &&
+				   param->id <= value_limit) {
+					facts[param->id] = cp_nac();
+				}
+			}
+		}
+	}
+
 	size_t outer_limit =
-		(size_t)value_limit * 2u + function_count * 2u + 32u;
+		(size_t)value_limit * 2u + function_count * 2u +
+		(size_t)block_limit + 32u;
 	bool converged = false;
 	for(size_t outer = 0; outer < outer_limit; ++outer) {
 		bool changed = false;
 		dq_foreach(module->functions, i) {
 			CirFunction *function = dq_at(module->functions, i);
 			if(!analyze_function_values(&ctx, function, &changed)) {
+				free(block_exec);
 				free(returns);
 				free(facts);
 				return false;
@@ -330,6 +499,7 @@ bool cir_pass_interconstprop(CirModule *module) {
 			update_fact(&returns[i], ret, &changed);
 		}
 		if(!propagate_call_arguments(&ctx, &changed)) {
+			free(block_exec);
 			free(returns);
 			free(facts);
 			return false;
@@ -340,6 +510,7 @@ bool cir_pass_interconstprop(CirModule *module) {
 		}
 	}
 	if(!converged) {
+		free(block_exec);
 		free(returns);
 		free(facts);
 		return false;
@@ -348,6 +519,9 @@ bool cir_pass_interconstprop(CirModule *module) {
 	bool changed = false;
 	dq_foreach(module->functions, i) {
 		CirFunction *function = dq_at(module->functions, i);
+		if(!is_block_exec(&ctx, function->entry)) {
+			continue;
+		}
 		dq_foreach(function->params, p) {
 			CirValue *param = dq_at(function->params, p);
 			if(param->kind != CIR_VAL_PARAM ||
@@ -365,9 +539,35 @@ bool cir_pass_interconstprop(CirModule *module) {
 		}
 		dq_foreach(function->blocks, bi) {
 			CirBlock *block = dq_at(function->blocks, bi);
+			if(!is_block_exec(&ctx, block)) {
+				continue;
+			}
 			dq_foreach(block->insts, j) {
 				CirInst *inst = dq_at(block->insts, j);
-				if(inst->op != CIR_CALL || inst->result == NULL ||
+				if(inst->op == CIR_CONDBR) {
+					CpValue lhs = value_fact(&ctx, inst->a);
+					CpValue rhs = value_fact(&ctx, inst->b);
+					if(lhs.kind == CP_CONST && rhs.kind == CP_CONST) {
+						CirBlock *target =
+							eval_cmp(inst->cmp, lhs.value, rhs.value)
+								? inst->true_block
+								: inst->false_block;
+						if(target != inst->true_block) {
+							cir_edit_phi_remove_incoming(
+								inst->true_block, block);
+						}
+						if(target != inst->false_block) {
+							cir_edit_phi_remove_incoming(
+								inst->false_block, block);
+						}
+						cir_edit_make_branch(block, target);
+						changed = true;
+					}
+					continue;
+				}
+				if((inst->op != CIR_CALL && inst->op != CIR_PHI &&
+					inst->op != CIR_BIN) ||
+				   inst->result == NULL ||
 				   inst->result->type == NULL ||
 				   inst->result->type->kind != TY_INT) {
 					continue;
@@ -383,6 +583,7 @@ bool cir_pass_interconstprop(CirModule *module) {
 			}
 		}
 	}
+	free(block_exec);
 	free(returns);
 	free(facts);
 	return changed;

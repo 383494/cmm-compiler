@@ -10,6 +10,7 @@ typedef struct Emit {
 	FILE *out;
 	const CirModule *module;
 	DEQUE_T(char *) owned;
+	STRMAP_T(int) used_names;
 	unsigned next_temp;
 	bool ok;
 } Emit;
@@ -118,7 +119,13 @@ static void emit_line(Emit *emit, const char *format, ...) {
 }
 
 static const char *new_temp(Emit *emit) {
-	return emit_format(emit, "e%u", ++emit->next_temp);
+	for(;;) {
+		const char *name = emit_format(emit, "e%u", ++emit->next_temp);
+		if(!strmap_has(emit->used_names, name)) {
+			strmap_put_handle(emit->used_names, name, (void *)1);
+			return name;
+		}
+	}
 }
 
 static const char *addr_text(Emit *emit, const CirValue *value) {
@@ -134,11 +141,26 @@ static const char *addr_text(Emit *emit, const CirValue *value) {
 	case CIR_VAL_TEMP:
 		return value->name;
 	case CIR_VAL_PARAM:
+		if(value->type != NULL && value->type->kind == TY_PTR) {
+			return value->name;
+		}
+		break;
 	case CIR_VAL_CONST:
 		break;
 	}
 	emit->ok = false;
 	return "#0";
+}
+
+static const char *value_text(Emit *emit, const CirValue *value) {
+	if(value == NULL) {
+		emit->ok = false;
+		return "#0";
+	}
+	if(value->kind == CIR_VAL_SLOT || value->kind == CIR_VAL_GLOBAL) {
+		return emit_format(emit, "&%s", value->name);
+	}
+	return value->name;
 }
 
 static const char *load_text(Emit *emit, const CirValue *value) {
@@ -149,11 +171,9 @@ static const char *load_text(Emit *emit, const CirValue *value) {
 	if(value->kind == CIR_VAL_SLOT || value->kind == CIR_VAL_GLOBAL) {
 		return value->name;
 	}
-	if(value->kind == CIR_VAL_ADDR || value->kind == CIR_VAL_TEMP) {
+	if(value->kind == CIR_VAL_ADDR || value->kind == CIR_VAL_TEMP ||
+	   value->kind == CIR_VAL_PARAM) {
 		return emit_format(emit, "*%s", value->name);
-	}
-	if(value->kind == CIR_VAL_PARAM) {
-		return value->name;
 	}
 	return value->name;
 }
@@ -166,7 +186,8 @@ static const char *store_text(Emit *emit, const CirValue *value) {
 	if(value->kind == CIR_VAL_SLOT || value->kind == CIR_VAL_GLOBAL) {
 		return value->name;
 	}
-	if(value->kind == CIR_VAL_ADDR || value->kind == CIR_VAL_TEMP) {
+	if(value->kind == CIR_VAL_ADDR || value->kind == CIR_VAL_TEMP ||
+	   value->kind == CIR_VAL_PARAM) {
 		return emit_format(emit, "*%s", value->name);
 	}
 	emit->ok = false;
@@ -175,11 +196,7 @@ static const char *store_text(Emit *emit, const CirValue *value) {
 
 
 static const char *arg_text(Emit *emit, const CirValue *value) {
-	Type *pointee = value != NULL ? address_pointee(value) : NULL;
-	if(pointee != NULL && type_is_aggregate(pointee)) {
-		return addr_text(emit, value);
-	}
-	return value != NULL ? value->name : "#0";
+	return value_text(emit, value);
 }
 
 static const char *bin_text(CirBinOp op) {
@@ -195,6 +212,24 @@ static const char *bin_text(CirBinOp op) {
 	default:
 		return "+";
 	}
+}
+
+static CirCmp invert_cmp(CirCmp cmp) {
+	switch(cmp) {
+	case CIR_EQ:
+		return CIR_NE;
+	case CIR_NE:
+		return CIR_EQ;
+	case CIR_LT:
+		return CIR_GE;
+	case CIR_LE:
+		return CIR_GT;
+	case CIR_GT:
+		return CIR_LE;
+	case CIR_GE:
+		return CIR_LT;
+	}
+	return CIR_NE;
 }
 
 static const char *cmp_text(CirCmp cmp) {
@@ -256,6 +291,20 @@ static void emit_copy(Emit *emit, const CirInst *inst) {
 
 static void emit_gep(Emit *emit, const CirInst *inst) {
 	const char *base = addr_text(emit, inst->a);
+	if(inst->byte_offset) {
+		if(inst->b == NULL) {
+			if(inst->offset == 0) {
+				emit_line(emit, "%s := %s", inst->result->name, base);
+			} else if(inst->offset > 0) {
+				emit_line(emit, "%s := %s + #%d", inst->result->name, base, inst->offset);
+			} else {
+				emit_line(emit, "%s := %s - #%ld", inst->result->name, base, -(long)inst->offset);
+			}
+			return;
+		}
+		emit_line(emit, "%s := %s + %s", inst->result->name, base, inst->b->name);
+		return;
+	}
 	if(inst->b == NULL) {
 		if(inst->offset == 0) {
 			emit_line(emit, "%s := %s", inst->result->name, base);
@@ -303,8 +352,8 @@ static bool argument_is_address(const Emit *emit, const CirInst *inst,
 			: NULL;
 	if(callee != NULL && callee->sig != NULL &&
 	   index < dq_len(callee->sig->func.params)) {
-		return type_is_aggregate(
-			dq_at(callee->sig->func.params, index));
+		Type *param = dq_at(callee->sig->func.params, index);
+		return param->kind == TY_PTR || type_is_aggregate(param);
 	}
 	Type *pointee = value != NULL ? address_pointee(value) : NULL;
 	return pointee != NULL && type_is_aggregate(pointee);
@@ -320,10 +369,41 @@ static const char *call_arg_text(Emit *emit, const CirInst *inst,
 	if(argument_is_address(emit, inst, index, value)) {
 		return addr_text(emit, value);
 	}
-	return value != NULL ? value->name : "#0";
+	return value_text(emit, value);
 }
 
-static void emit_call(Emit *emit, const CirInst *inst) {
+static bool value_is_used_in_function(const CirFunction *function,
+									  const CirValue *target) {
+	if(function == NULL || target == NULL) {
+		return false;
+	}
+	dq_foreach(function->blocks, bi) {
+		CirBlock *block = dq_at(function->blocks, bi);
+		dq_foreach(block->insts, ji) {
+			CirInst *inst = dq_at(block->insts, ji);
+			if(inst->a == target || inst->b == target) {
+				return true;
+			}
+			if(inst->op == CIR_CALL) {
+				dq_foreach(inst->args, k) {
+					if(dq_at(inst->args, k) == target) {
+						return true;
+					}
+				}
+			} else if(inst->op == CIR_PHI) {
+				dq_foreach(inst->phi.values, k) {
+					if(dq_at(inst->phi.values, k) == target) {
+						return true;
+					}
+				}
+			}
+		}
+	}
+	return false;
+}
+
+static void emit_call(Emit *emit, const CirFunction *function,
+					  const CirInst *inst) {
 	if(inst->callee == NULL) {
 		emit->ok = false;
 		return;
@@ -343,7 +423,8 @@ static void emit_call(Emit *emit, const CirInst *inst) {
 				return;
 			}
 			emit_line(emit, "WRITE %s", arg_text(emit, dq_front(inst->args)));
-			if(inst->result != NULL) {
+			if(inst->result != NULL &&
+			   value_is_used_in_function(function, inst->result)) {
 				emit_line(emit, "%s := #0", inst->result->name);
 			}
 			return;
@@ -361,7 +442,8 @@ static void emit_call(Emit *emit, const CirInst *inst) {
 	emit_line(emit, "%s := CALL %s", inst->result->name, inst->callee);
 }
 
-static void emit_inst(Emit *emit, const CirInst *inst) {
+static void emit_inst(Emit *emit, const CirFunction *function,
+					  const CirInst *inst, const CirBlock *next_block) {
 	switch(inst->op) {
 	case CIR_ALLOCA:
 		if(inst->result == NULL || inst->type == NULL) {
@@ -384,7 +466,7 @@ static void emit_inst(Emit *emit, const CirInst *inst) {
 			emit->ok = false;
 			return;
 		}
-		emit_line(emit, "%s := %s", store_text(emit, inst->a), inst->b->name);
+		emit_line(emit, "%s := %s", store_text(emit, inst->a), value_text(emit, inst->b));
 		return;
 	case CIR_GEP:
 		emit_gep(emit, inst);
@@ -397,10 +479,10 @@ static void emit_inst(Emit *emit, const CirInst *inst) {
 			emit->ok = false;
 			return;
 		}
-		emit_line(emit, "%s := %s %s %s", inst->result->name, inst->a->name, bin_text(inst->bin), inst->b->name);
+		emit_line(emit, "%s := %s %s %s", inst->result->name, value_text(emit, inst->a), bin_text(inst->bin), value_text(emit, inst->b));
 		return;
 	case CIR_CALL:
-		emit_call(emit, inst);
+		emit_call(emit, function, inst);
 		return;
 	case CIR_PHI:
 		emit_unsupported(emit, "SSA phi reached MMC emitter");
@@ -410,7 +492,9 @@ static void emit_inst(Emit *emit, const CirInst *inst) {
 			emit->ok = false;
 			return;
 		}
-		emit_line(emit, "GOTO %s", inst->true_block->name);
+		if(inst->true_block != next_block) {
+			emit_line(emit, "GOTO %s", inst->true_block->name);
+		}
 		return;
 	case CIR_CONDBR:
 		if(inst->a == NULL || inst->b == NULL ||
@@ -418,11 +502,17 @@ static void emit_inst(Emit *emit, const CirInst *inst) {
 			emit->ok = false;
 			return;
 		}
-		emit_line(emit, "IF %s %s %s GOTO %s", inst->a->name, cmp_text(inst->cmp), inst->b->name, inst->true_block->name);
-		emit_line(emit, "GOTO %s", inst->false_block->name);
+		if(inst->false_block == next_block) {
+			emit_line(emit, "IF %s %s %s GOTO %s", value_text(emit, inst->a), cmp_text(inst->cmp), value_text(emit, inst->b), inst->true_block->name);
+		} else if(inst->true_block == next_block) {
+			emit_line(emit, "IF %s %s %s GOTO %s", value_text(emit, inst->a), cmp_text(invert_cmp(inst->cmp)), value_text(emit, inst->b), inst->false_block->name);
+		} else {
+			emit_line(emit, "IF %s %s %s GOTO %s", value_text(emit, inst->a), cmp_text(inst->cmp), value_text(emit, inst->b), inst->true_block->name);
+			emit_line(emit, "GOTO %s", inst->false_block->name);
+		}
 		return;
 	case CIR_RET:
-		emit_line(emit, "RETURN %s", inst->a != NULL ? inst->a->name : "#0");
+		emit_line(emit, "RETURN %s", inst->a != NULL ? value_text(emit, inst->a) : "#0");
 		return;
 	}
 }
@@ -450,6 +540,43 @@ static void emit_globals(Emit *emit, const CirModule *module) {
 	}
 }
 
+static bool block_needs_label(const CirFunction *function,
+							  const CirBlock *target) {
+	if(target == function->entry) {
+		return false;
+	}
+	size_t count = dq_len(function->blocks);
+	for(size_t i = 0; i < count; ++i) {
+		CirBlock *block = dq_at(function->blocks, i);
+		CirBlock *next_block =
+			i + 1 < count ? dq_at(function->blocks, i + 1) : NULL;
+		if(dq_empty(block->insts)) {
+			continue;
+		}
+		CirInst *term = dq_back(block->insts);
+		if(term->op == CIR_BR) {
+			if(term->true_block == target && term->true_block != next_block) {
+				return true;
+			}
+		} else if(term->op == CIR_CONDBR) {
+			if(term->false_block == next_block) {
+				if(term->true_block == target) {
+					return true;
+				}
+			} else if(term->true_block == next_block) {
+				if(term->false_block == target) {
+					return true;
+				}
+			} else {
+				if(term->true_block == target || term->false_block == target) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 static void emit_function(Emit *emit, const CirFunction *function,
 						  const CirModule *module) {
 	emit_line(emit, "FUNCTION %s :", function->name);
@@ -460,13 +587,16 @@ static void emit_function(Emit *emit, const CirFunction *function,
 	if(strcmp(function->name, "main") == 0) {
 		emit_globals(emit, module);
 	}
-	dq_foreach(function->blocks, i) {
+	size_t block_count = dq_len(function->blocks);
+	for(size_t i = 0; i < block_count; ++i) {
 		CirBlock *block = dq_at(function->blocks, i);
-		if(block != function->entry) {
+		CirBlock *next_block =
+			i + 1 < block_count ? dq_at(function->blocks, i + 1) : NULL;
+		if(block_needs_label(function, block)) {
 			emit_line(emit, "LABEL %s :", block->name);
 		}
 		dq_foreach(block->insts, j) {
-			emit_inst(emit, dq_at(block->insts, j));
+			emit_inst(emit, function, dq_at(block->insts, j), next_block);
 		}
 	}
 }
@@ -476,8 +606,15 @@ bool cir_emit_mmc(FILE *out, const CirModule *module) {
 		return false;
 	}
 	Emit emit = {.out = out, .module = module, .ok = true};
+	dq_foreach(module->values, i) {
+		CirValue *v = dq_at(module->values, i);
+		if(v != NULL && v->name != NULL) {
+			strmap_put_handle(emit.used_names, v->name, (void *)1);
+		}
+	}
 	if(module_has_scalar_float(module)) {
 		emit_unsupported(&emit, "scalar float types are not supported");
+		strmap_free_handle(emit.used_names);
 		return false;
 	}
 	const CirFunction *main_function = NULL;
@@ -488,17 +625,16 @@ bool cir_emit_mmc(FILE *out, const CirModule *module) {
 			break;
 		}
 	}
-	if(main_function == NULL) {
-		emit_unsupported(&emit, "missing main function");
-		return false;
+	if(main_function != NULL) {
+		emit_function(&emit, main_function, module);
 	}
-	emit_function(&emit, main_function, module);
 	dq_foreach(module->functions, i) {
 		CirFunction *function = dq_at(module->functions, i);
 		if(function != main_function) {
 			emit_function(&emit, function, module);
 		}
 	}
+	strmap_free_handle(emit.used_names);
 	dq_foreach(emit.owned, i) {
 		free(dq_at(emit.owned, i));
 	}
